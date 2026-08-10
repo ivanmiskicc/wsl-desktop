@@ -61,19 +61,54 @@ record() {
 # ---------------------------------------------------------------------------
 
 # git_shallow_clone <dest> <url> <tag>
-# Idempotent: leaves an existing checkout alone (a prior partial build may
-# have already configured it in place). dest is always .../<dep-name>/src,
-# so the dep name for logging is dest's grandparent-relative basename.
+# Idempotent: leaves an existing, valid checkout alone (a prior partial
+# build may have already configured it in place). dest is always
+# .../<dep-name>/src, so the dep name for logging is dest's
+# grandparent-relative basename.
+#
+# Two complementary defenses against a clone interrupted mid-transfer, which
+# would otherwise leave `dest` existing-but-corrupt and *permanently*
+# trusted by the `[[ -d "${dest}" ]]` check every later run — failing
+# configure/build against a broken tree until a human manually `rm -rf`s it:
+#
+#   1. Detect: if `dest` exists but `git rev-parse HEAD` fails in it (not a
+#      valid checkout — e.g. a leftover from a kill/crash before this fix
+#      existed, or any other corruption), remove it and re-clone instead of
+#      trusting it.
+#   2. Prevent recurrence: clone into a fresh sibling tmp path and rename
+#      into place only once `git clone` itself exits 0, so from here on
+#      `dest` can never come into existence in a partial state to begin
+#      with — a kill mid-clone leaves only the orphaned tmp dir behind,
+#      `dest` stays absent, and the next run cleanly re-clones.
 git_shallow_clone() {
   local dest="$1" url="$2" tag="$3"
   local dep_name
   dep_name="$(basename -- "$(dirname -- "${dest}")")"
+
   if [[ -d "${dest}" ]]; then
-    log "${dep_name}: source already present at ${dest}, skipping clone"
-    return
+    # `-e "${dest}/.git"` first, not just `git -C "${dest}" rev-parse`
+    # alone: dest lives inside this repo's own working tree, and git's
+    # directory discovery walks up to an *enclosing* repo whenever a
+    # subdirectory has no `.git` of its own — so a bare rev-parse check
+    # would silently "succeed" against wsl-desktop's own HEAD even when
+    # dest has no checkout at all, defeating the whole check.
+    if [[ -e "${dest}/.git" ]] && git -C "${dest}" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      log "${dep_name}: source already present at ${dest}, skipping clone"
+      return
+    fi
+    log "${dep_name}: ${dest} exists but is not a valid git checkout (likely an interrupted clone) — removing and re-cloning"
+    rm -rf -- "${dest}"
   fi
+
   log "${dep_name}: cloning ${url} @ ${tag}"
-  git clone --quiet --depth 1 --branch "${tag}" -- "${url}" "${dest}"
+  mkdir -p -- "$(dirname -- "${dest}")"
+  local tmp_dest
+  tmp_dest="$(mktemp -u -- "${dest}.tmp.XXXXXX")"
+  if ! git clone --quiet --depth 1 --branch "${tag}" -- "${url}" "${tmp_dest}"; then
+    rm -rf -- "${tmp_dest}"
+    return 1
+  fi
+  mv -- "${tmp_dest}" "${dest}"
 }
 
 # meson_build <name> <src-dir> <build-dir> [extra meson setup args...]
