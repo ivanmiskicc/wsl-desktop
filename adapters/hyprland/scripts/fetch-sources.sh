@@ -171,9 +171,13 @@ fetch_lua() {
   index="$(curl -fsSL --max-time 30 "${LUA_FTP_URL}")"
 
   local version
+  # "|| true": under pipefail, grep finding zero matches makes the whole
+  # pipeline (and thus this assignment) fail, which set -e would treat as a
+  # fatal error before the -z check below ever runs. Degrade a genuine
+  # zero-match case to an empty $version instead, so the check below fires.
   version="$(grep -oE 'lua-5\.5\.[0-9]+\.tar\.gz' <<<"${index}" \
     | sed -e 's/^lua-//' -e 's/\.tar\.gz$//' \
-    | sort -V -u | tail -n1)"
+    | sort -V -u | tail -n1)" || true
 
   if [[ -z "${version}" ]]; then
     err "no lua-5.5.x tarball found on ${LUA_FTP_URL}"
