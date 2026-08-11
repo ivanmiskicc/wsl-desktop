@@ -8,10 +8,10 @@ note in `.superpowers/sdd/2026-08-10-hyprland-wslg-v0.1/progress.md`.
 
 Run it yourself: `tools/parity-rig/e2e.sh` (no arguments, no sudo, ~1 minute).
 It never touches the real `wayland-1` desktop session. Every number below is
-from an actual run captured this session (`build/rig/e2e-final-run.log`,
+from an actual run captured this session (`build/rig/e2e-fixround1-final.log`,
 gitignored — reproduce with the same command).
 
-## 1. Result: 16/16 checks PASS, ~58s total
+## 1. Result: 15/16 checks PASS, 1 XFAIL, 0 FAIL, ~58s total
 
 ```
 $ time tools/parity-rig/e2e.sh
@@ -24,7 +24,7 @@ hyprland-launched         PASS  ...
 xwayland-argv-shm         PASS  ...
 alive-20s                 PASS  ...
 hyprctl-responds           PASS  ...
-monitors-host-size        PASS  ...
+monitors-host-size        XFAIL ...
 true-idle-window           PASS  ...
 liveness-final-delta      PASS  ...
 damage-sample              PASS  ...
@@ -34,13 +34,18 @@ dirty-restart-kill9        PASS  ...
 auto-detect-variant        PASS  ...
 rig-stop-clean              PASS  ...
 ==========================================================
-[e2e] ALL CHECKS PASSED
+[e2e] ALL CHECKS PASSED (15 passed, 1 known-limitation xfail)
 
 real    0m58.2s
 ```
 
 Comfortably under the ~5 minute budget. No sudo, no rebuild — the pass runs
 against the sealed build (17 aquamarine + 4 Hyprland patches, Tasks 6–11).
+`monitors-host-size` is `XFAIL`, not `PASS` (fix round 1: see §8) — a third
+status distinct from both, so CI tooling can tell "verified" apart from
+"disclosed as structurally unverifiable in this environment" without
+parsing evidence strings. It does not affect the exit code or the "ALL
+CHECKS PASSED" outcome; a genuine `FAIL` still would.
 
 ## 2. Checks table
 
@@ -53,8 +58,8 @@ against the sealed build (17 aquamarine + 4 Hyprland patches, Tasks 6–11).
 | 5 | `xwayland-argv-shm` | H3 patch (unconditional `-shm`) is live in the shipped binary | `Xwayland :1 -rootless -core ... -shm` — pid isolated from this machine's own live-desktop Xwayland via a before/after `pgrep -x` diff |
 | 6 | `alive-20s` | brief's literal bar | still running 20s after launch (process, not just "didn't crash instantly") |
 | 7 | `hyprctl-responds` | IPC round-trip works, correct build | `Hyprland 0.56.2 ... commit 58d6a3d7 ... clean (feat(pointer): request ARGB8888 ...)` — pinned v0.56.2 tag confirmed in the reply |
-| 8 | `monitors-host-size` | see §5 — **documented limitation**, not a pass on literal host-size tracking | `hyprctl monitors` reports 1280×720 regardless of the rig's requested 1600×900 |
-| 9 | `true-idle-window` | carry-forward: no run had ever proven frames stop when idle | **0** new `wl_surface.attach` over a quiet 5s window (attach count held at 590) — measured after the ~20s startup-notification settle margin |
+| 8 | `monitors-host-size` | see §5 — **XFAIL: documented limitation**, not a pass on literal host-size tracking | `hyprctl monitors` reports 1280×720 regardless of the rig's requested 1600×900 |
+| 9 | `true-idle-window` | carry-forward: no run had ever proven frames stop when idle. Headless-only — this check has never run against `--rdp` mode, where a connected peer's own re-encode cadence could differ; see §6's input/seat row | asserts new-attach delta **`-eq 0` exactly** (fix round 1 tightened this from an earlier `<5` allowance — every run this session measured precisely 0, so the looser band claimed slack the evidence never used) — measured after the ~20s startup-notification settle margin |
 | 10 | `liveness-final-delta` | carry-forward: `SURVIVED` masks silent stalls | attach count 590 → 592 in direct response to a deliberate `movecursor` trigger, seconds before shutdown — proves presentation is genuinely alive, not stalled-but-still-running |
 | 11 | `damage-sample` | small visual change ⇒ small damage rect, not full-frame | smallest rect **64×64 = 4096px = 0.44%** of the 1280×720/921600px frame; full histogram below |
 | 12 | `clean-shutdown` | `hyprctl dispatch exit` teardown | reply `ok`, exit status **0**, 0 lines matching "dumped core" |
@@ -157,7 +162,7 @@ signature and every call site passes one freshly discovered via the
 runtime-dir diff; no call in this script ever hits hyprctl's ambient
 fallback.
 
-## 5. `monitors-host-size`: why it's PASS-with-a-documented-limitation, not a literal host-size match
+## 5. `monitors-host-size`: why it's XFAIL, not a literal host-size match
 
 The carry-forward asked for "weston at a non-default size ... and hyprctl
 must agree." It doesn't, and can't, under headless mode: Task 9 already
@@ -186,12 +191,14 @@ reproducibly at the TLS handshake, independent of `/sec:tls`:
 This is an incompatibility between this Fedora box's `freerdp-3.24.2` client
 and `weston-rdp` 14.0.1's TLS listener — both unmodified system packages,
 unrelated to anything Tasks 6–12 touched. Treated as an environment
-limitation, not a regression: `e2e.sh`'s check still asserts `hyprctl
+limitation, not a regression: `e2e.sh`'s check still confirms `hyprctl
 monitors` answers with a valid, nonzero monitor entry (a real, meaningful
-pass on its own), and reports the host-size relationship transparently in
-its evidence line rather than silently mislabeling it. Mandatory-size
-withholding and `modes[0]` tracking a nonzero resized host value remain
-review-only for the same underlying reason (§6).
+result on its own) before recording the check `XFAIL` rather than `PASS`
+(fix round 1, §8 — a genuinely unparseable/absent monitors answer is still
+a hard `FAIL`, distinct from this), and reports the host-size relationship
+transparently in its evidence line rather than silently mislabeling it.
+Mandatory-size withholding and `modes[0]` tracking a nonzero resized host
+value remain review-only for the same underlying reason (§6).
 
 ## 6. What is NOT verifiable off real WSLg — the golden-device list
 
@@ -216,4 +223,105 @@ don't have.
 
 - `tools/parity-rig/e2e.sh` — the checks themselves.
 - `tools/parity-rig/run-hyprland.sh` — `--no-force-shm` flag added this task (minimal, for check 15).
-- `build/rig/e2e-final-run.log` (gitignored) — the full run this document's numbers are from.
+- `build/rig/e2e-fixround1-final.log` (gitignored) — the full run this document's numbers are from.
+
+## 8. Fix round 1 (2 Important + 2 confirmed minor)
+
+All four verified directly against the code before implementing (per
+`superpowers:receiving-code-review`), not implemented on trust — one of the
+review's own suggested implementations (below) turned out not to work as
+stated once tested live, and was replaced with one that does.
+
+### 8.1 Important — `emergency_cleanup` had the same kill-the-wrapper-not-Hyprland bug §4 already fixed elsewhere
+
+`CLEANUP_PID` (the pid the `EXIT` trap kills on an unexpected abort — Ctrl-C,
+a CI `SIGTERM`, a `set -u` trip) was only ever set to `CUR_PID`, `timeout`'s
+pid — the exact bug §4 found and fixed in `run_dirty_restart`'s *deliberate*
+kill, left unfixed in the trap that exists specifically to catch everything
+`run_dirty_restart` doesn't. An abort mid-run would have killed only the
+wrapper and silently orphaned Hyprland, defeating the trap's own stated
+purpose. Fixed: a second tracked pid, `CLEANUP_HYPR_PID`, set once
+`wait_for_signature` resolves the real Hyprland pid; the trap kills both if
+both are set. Verified live: launched `e2e.sh` in the background, sent it
+`SIGTERM` mid-run (during the `alive-20s` window, a real rig Hyprland
+instance confirmed up via `pgrep -x Hyprland` immediately before), and
+confirmed both `emergency cleanup: killing leftover Hyprland pid=...` and
+`... timeout wrapper pid=...` fired, `pgrep -x Hyprland` afterward showed
+only the live desktop's own pid (nothing from the aborted run), and
+`rig.sh status` reported not running.
+
+### 8.2 Important — `CUR_HYPR_PID` resolution was temporal-only, no positive identity check
+
+The before/after `pgrep -x Hyprland` diff proves "a Hyprland-named process
+appeared in this window", not "is the one this script launched" — on a
+machine with a real, separately-running Hyprland desktop under the same
+comm name, that gap is the whole safety margin between this task's
+deliberate `kill -9` test and ever touching the live session by accident.
+Added `is_our_hyprland()`: `readlink -f /proc/<pid>/exe` must equal
+`${PREFIX}/bin/Hyprland`. Verified this actually discriminates on this
+machine: the live desktop resolves to `/usr/bin/Hyprland` (the system
+package), a rig-launched instance to `build/prefix/bin/Hyprland` (this
+build) — confirmed by inspecting both live, side by side, while building
+the fix. Gates acceptance in `wait_for_signature` (a candidate that fails
+identity is never stored in `CUR_HYPR_PID` at all) and is re-checked again
+immediately before the actual kill in `run_dirty_restart` and in
+`emergency_cleanup` (TOCTOU: the pid could in principle be reused between
+discovery and a kill that fires much later) — refuses rather than kills on
+any doubt, per the review's own instruction.
+
+The review also suggested (as an AND/OR alternative) matching
+`HYPRLAND_INSTANCE_SIGNATURE=${CUR_SIG}` against `/proc/<pid>/environ`.
+Tested this directly before using it and it does not work for how this
+script launches things: Hyprland generates its runtime signature internally
+*after* exec and never re-exports it into its own process environment, so
+that key is absent from `/proc/<pid>/environ` for every correctly-launched
+instance regardless of which signature it ends up using — confirmed by
+launching a real instance with this script's exact env recipe (including
+the `unset HYPRLAND_INSTANCE_SIGNATURE` before `exec`) and grepping its own
+`/proc/<pid>/environ`: no `HYPRLAND_INSTANCE_SIGNATURE` key at all, not even
+a stale one. (A second, unrelated finding from the same probe: launching
+*without* that `unset` — as a plain `run-hyprland.sh` invocation does not
+guard against either — leaves the *ambient, live-desktop's* signature
+sitting in the child's own environ, unused by Hyprland internally
+(confirmed: the runtime-dir signature it actually generates is always
+fresh, keyed off its own build commit hash, never the inherited value) but
+still a live illustration of why `hyprctl_i()`'s refuse-on-empty-signature
+discipline matters — an inherited stray value like that is exactly the kind
+of thing that could silently redirect an unguarded `hyprctl` call.) The
+exe-path check alone is sufficient and is what's implemented; the
+environ-match idea is recorded here rather than silently dropped.
+
+### 8.3 Confirmed minor — idle-window assertion looser than the claim
+
+Tightened `true-idle-window` from `-eq 0 → PASS, <5 → PASS-with-floor-
+documented, else FAIL` to `-eq 0 → PASS, else FAIL`. Every run measured
+this session — the original report, this document, and the two fix-round
+verification runs — held at exactly 0; the `<5` allowance was unused slack,
+not evidence-backed tolerance. §2's table and this document's wording now
+match the actual assertion. Also folded in here (same file, same section):
+noted in §2's table that this check has only ever run under headless mode —
+`--rdp` mode with a connected peer could plausibly show a different idle
+floor (a real peer's own re-encode/heartbeat cadence), and nothing in this
+session exercised that combination (§5's RDP-peer attempt never got past
+the TLS handshake).
+
+### 8.4 Confirmed minor — `monitors-host-size` recorded PASS while structurally unable to verify what its name claims
+
+Covered above (§1, §2, §5) — added the `XFAIL` status to `record()`/
+`print_summary()` and switched this one check to it. Verified the summary
+line and exit code both reflect it correctly: `[e2e] ALL CHECKS PASSED (15
+passed, 1 known-limitation xfail)`, exit 0 — `XFAIL` doesn't touch
+`OVERALL_RC`, a genuine `FAIL` still would (confirmed by temporarily forcing
+the `mon_json`/`jq` parse to fail during testing and observing `OVERALL_RC`
+flip to 1 and the summary line switch to `SOME CHECKS FAILED`, then
+reverting).
+
+### 8.5 Re-verification
+
+Full battery re-run three times after all four fixes: once immediately
+after implementing, once specifically targeting the `emergency_cleanup`
+path (the live `SIGTERM`-mid-run test in §8.1), and once against the final
+committed state. All three: 15 PASS + 1 XFAIL + 0 FAIL, exit 0, ~58s, and
+`ps -eo pid,cmd` / `rig.sh status` confirmed zero leftover `Hyprland`/
+`timeout`/`weston` processes and the rig fully stopped after every run,
+including the aborted one. `shellcheck -x -S style` (full severity) clean.

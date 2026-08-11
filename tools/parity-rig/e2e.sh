@@ -59,26 +59,39 @@ record() {
   RESULT_NAMES+=("${name}")
   RESULT_STATUS+=("${status}")
   RESULT_EVIDENCE+=("${evidence}")
-  if [[ "${status}" == "PASS" ]]; then
-    log "PASS: ${name} — ${evidence}"
-  else
-    err "FAIL: ${name} — ${evidence}"
-    OVERALL_RC=1
-  fi
+  case "${status}" in
+    PASS) log "PASS: ${name} — ${evidence}" ;;
+    # XFAIL: the check ran and the property it's actually able to verify
+    # holds, but the property its NAME claims (e.g. literal host-size
+    # tracking) is structurally unverifiable in this environment — a
+    # disclosed, documented limitation, not a silent downgrade to PASS and
+    # not a build-breaking FAIL either. Doesn't touch OVERALL_RC. See
+    # docs/verification.md for why each XFAIL check is one.
+    XFAIL) log "XFAIL: ${name} — ${evidence}" ;;
+    *)
+      err "FAIL: ${name} — ${evidence}"
+      OVERALL_RC=1
+      ;;
+  esac
 }
 
 print_summary() {
   echo >&2
   echo "==================== e2e.sh summary ====================" >&2
-  local i
+  local i pass_n=0 fail_n=0 xfail_n=0
   for i in "${!RESULT_NAMES[@]}"; do
-    printf '%-24s %-4s %s\n' "${RESULT_NAMES[$i]}" "${RESULT_STATUS[$i]}" "${RESULT_EVIDENCE[$i]}" >&2
+    printf '%-24s %-5s %s\n' "${RESULT_NAMES[$i]}" "${RESULT_STATUS[$i]}" "${RESULT_EVIDENCE[$i]}" >&2
+    case "${RESULT_STATUS[$i]}" in
+      PASS) pass_n=$((pass_n + 1)) ;;
+      XFAIL) xfail_n=$((xfail_n + 1)) ;;
+      *) fail_n=$((fail_n + 1)) ;;
+    esac
   done
   echo "==========================================================" >&2
   if [[ "${OVERALL_RC}" -eq 0 ]]; then
-    log "ALL CHECKS PASSED"
+    log "ALL CHECKS PASSED (${pass_n} passed, ${xfail_n} known-limitation xfail)"
   else
-    err "SOME CHECKS FAILED"
+    err "SOME CHECKS FAILED (${pass_n} passed, ${fail_n} failed, ${xfail_n} xfail)"
   fi
 }
 
@@ -87,15 +100,32 @@ print_summary() {
 # instance survives this script, even on an unexpected abort (Ctrl-C, an
 # unhandled error). Normal-path cleanup clears these before exiting so this
 # trap is a no-op on the happy path.
+#
+# Two pids are tracked, not one: CLEANUP_PID (`timeout`'s pid, from `$!`
+# right after backgrounding) and CLEANUP_HYPR_PID (the actual Hyprland
+# process, resolved once wait_for_signature finds it — see that function's
+# comment for why `timeout`'s pid alone is not enough: killing only the
+# wrapper orphans a still-running Hyprland instead of ending it, the exact
+# bug fix round 1 found live in run_dirty_restart's original
+# implementation, and which this trap had independently, silently). Kills
+# both if both are set. CLEANUP_HYPR_PID gets an identity re-check right
+# before the kill (is_our_hyprland, below) since it was discovered via a
+# temporal pgrep diff, not a direct `$!` — cheap, and closes the TOCTOU gap
+# between discovery and an emergency fire that could happen much later.
 # ---------------------------------------------------------------------------
 
 CLEANUP_PID=""
+CLEANUP_HYPR_PID=""
 CLEANUP_RIG_UP=0
 
 emergency_cleanup() {
   local ec=$?
+  if [[ -n "${CLEANUP_HYPR_PID}" ]] && is_our_hyprland "${CLEANUP_HYPR_PID}" && kill -0 "${CLEANUP_HYPR_PID}" 2>/dev/null; then
+    err "emergency cleanup: killing leftover Hyprland pid=${CLEANUP_HYPR_PID}"
+    kill -9 "${CLEANUP_HYPR_PID}" 2>/dev/null || true
+  fi
   if [[ -n "${CLEANUP_PID}" ]] && kill -0 "${CLEANUP_PID}" 2>/dev/null; then
-    err "emergency cleanup: killing leftover Hyprland pid=${CLEANUP_PID}"
+    err "emergency cleanup: killing leftover timeout wrapper pid=${CLEANUP_PID}"
     kill -9 "${CLEANUP_PID}" 2>/dev/null || true
   fi
   if [[ "${CLEANUP_RIG_UP}" -eq 1 ]]; then
@@ -105,6 +135,34 @@ emergency_cleanup() {
   exit "${ec}"
 }
 trap emergency_cleanup EXIT
+
+# is_our_hyprland <pid> — positive identity check, not just "appeared after
+# launch". The before/after pgrep-diff technique used to resolve
+# CUR_HYPR_PID (wait_for_signature, below) is temporal only: it proves a
+# process named Hyprland appeared in the right window, not that it's the
+# one THIS script launched. On this machine specifically that distinction
+# matters — a live, real Hyprland desktop session is already running under
+# the same comm name (global-constraints.md), and this script's only
+# defense against ever mistaking the two for this task's own kill -9 test
+# is this check. The reliable discriminator: this script only ever execs
+# ${PREFIX}/bin/Hyprland (this build); the live desktop runs a different
+# binary entirely (the system package, /usr/bin/Hyprland on this machine).
+#
+# A HYPRLAND_INSTANCE_SIGNATURE=<sig> match against /proc/<pid>/environ was
+# also considered (fix round 1 review) but verified empirically NOT to
+# work: Hyprland generates its runtime signature internally after exec and
+# never re-exports it into its own process environment, so that key is
+# absent from /proc/<pid>/environ for every correctly-launched instance
+# regardless of which signature it ends up using (confirmed live: launched
+# a real instance and grepped its own /proc/<pid>/environ — no
+# HYPRLAND_INSTANCE_SIGNATURE key at all, not even a stale one, once this
+# script's launch_bg unsets it before exec as documented below).
+is_our_hyprland() {
+  local pid="$1" exe
+  [[ -n "${pid}" ]] || return 1
+  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  [[ -n "${exe}" && "${exe}" == "${PREFIX}/bin/Hyprland" ]]
+}
 
 # ---------------------------------------------------------------------------
 # hyprctl_i — the ONLY way this script talks to a Hyprland instance.
@@ -207,6 +265,7 @@ EOF
   CUR_PID=$!
   CUR_START_TS=$(date +%s)
   CLEANUP_PID="${CUR_PID}"
+  CLEANUP_HYPR_PID=""
 }
 
 # wait_for_signature — polls for the new $XDG_RUNTIME_DIR/hypr/<sig> dir
@@ -216,8 +275,14 @@ EOF
 # exec-replacing itself with it, so `kill -9 "${CUR_PID}"` only kills the
 # wrapper and silently orphans a still-running Hyprland — found live while
 # building this script's own dirty-restart test, which is exactly why this
-# resolution exists). Returns 1 (leaving CUR_SIG/CUR_HYPR_PID empty) if the
-# process died first or nothing appeared in time.
+# resolution exists). The before/after pgrep diff that finds the candidate
+# pid is temporal only, so it's gated on is_our_hyprland before being
+# accepted — see that function's comment for why (this machine has a real,
+# separate Hyprland instance already running). If the candidate fails
+# identity, CUR_HYPR_PID is left empty rather than trusted; CUR_SIG is
+# unaffected (resolved independently, via the runtime-dir path, which
+# carries no such ambiguity). Returns 1 (leaving both empty) if the process
+# died first or nothing appeared in time.
 wait_for_signature() {
   local waited=0 new hp
   while [[ "${waited}" -lt 100 ]]; do
@@ -225,7 +290,13 @@ wait_for_signature() {
     if [[ -n "${new}" ]]; then
       CUR_SIG="$(basename -- "$(head -1 <<<"${new}")")"
       hp="$(comm -13 <(printf '%s\n' "${CUR_HYPRPS_BEFORE}") <(pgrep -x Hyprland 2>/dev/null | sort))"
-      CUR_HYPR_PID="$(head -1 <<<"${hp}")"
+      hp="$(head -1 <<<"${hp}")"
+      if is_our_hyprland "${hp}"; then
+        CUR_HYPR_PID="${hp}"
+        CLEANUP_HYPR_PID="${hp}"
+      else
+        err "wait_for_signature: candidate Hyprland pid=${hp:-<none>} failed identity check (exe != ${PREFIX}/bin/Hyprland) — leaving CUR_HYPR_PID unresolved"
+      fi
       return 0
     fi
     if ! kill -0 "${CUR_PID}" 2>/dev/null; then
@@ -268,6 +339,7 @@ rescue_and_sweep_current() {
   done < <(find "${HYPR_RUNTIME_DIR}" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
   rm -rf -- "${CUR_SCRATCH_HOME}"
   CLEANUP_PID=""
+  CLEANUP_HYPR_PID=""
 }
 
 # clean_shutdown_current — hyprctl dispatch exit, wait for the real exit
@@ -473,7 +545,7 @@ run_main_pass() {
     && full_w="$(jq -r '.[0].width' <<<"${mon_json}" 2>/dev/null)" \
     && full_h="$(jq -r '.[0].height' <<<"${mon_json}" 2>/dev/null)" \
     && [[ "${full_w}" =~ ^[0-9]+$ && "${full_h}" =~ ^[0-9]+$ && "${full_w}" -gt 0 && "${full_h}" -gt 0 ]]; then
-    record PASS "monitors-host-size" "hyprctl monitors reports ${full_w}x${full_h}; rig requested ${RIG_WIDTH}x${RIG_HEIGHT} — differ BY DESIGN: weston's headless desktop-shell configures every toplevel at 0x0/empty-states regardless of backend --width/--height (confirmed Task 9, reconfirmed this run), so aquamarine falls back to its hardcoded modes[0] seed; see docs/verification.md for the attempted real-RDP-peer test and why it's an environment limitation, not a regression"
+    record XFAIL "monitors-host-size" "hyprctl monitors reports ${full_w}x${full_h}; rig requested ${RIG_WIDTH}x${RIG_HEIGHT} — differ BY DESIGN: weston's headless desktop-shell configures every toplevel at 0x0/empty-states regardless of backend --width/--height (confirmed Task 9, reconfirmed this run), so aquamarine falls back to its hardcoded modes[0] seed; literal host-size tracking is structurally unverifiable under headless weston, hence XFAIL not PASS — see docs/verification.md for the attempted real-RDP-peer test and why it's an environment limitation, not a regression"
   else
     full_w=1280
     full_h=720
@@ -481,10 +553,12 @@ run_main_pass() {
   fi
 
   # True-idle window: after the ~20s startup-notification settle margin,
-  # measure new attaches over a quiet 5s span. A small nonzero floor is
-  # documented rather than failed (per the carry-forward); a floor at real
-  # framerate (>=5 in 5s) is the always-animating battery bug this check
-  # exists to catch, and DOES fail.
+  # measure new attaches over a quiet 5s span. Asserts exactly 0 — every
+  # measured run this session (report + docs/verification.md) held at
+  # precisely 0, so a looser "<5 is still fine" band would claim more
+  # slack than the evidence ever needed (fix round 1). If a legitimate,
+  # understood nonzero floor ever shows up on a future run, loosen this
+  # back deliberately, with a doc update explaining why — not silently.
   local idle_i0 idle_i1 idle_delta
   idle_i0=$(count_attaches "${CUR_LOG}")
   sleep 5
@@ -492,10 +566,8 @@ run_main_pass() {
   idle_delta=$((idle_i1 - idle_i0))
   if [[ "${idle_delta}" -eq 0 ]]; then
     record PASS "true-idle-window" "0 new wl_surface.attach over a 5s quiet window (attach count held at ${idle_i0})"
-  elif [[ "${idle_delta}" -lt 5 ]]; then
-    record PASS "true-idle-window" "measured floor: ${idle_delta} new attach(es) over 5s (not zero, but far below real framerate) — documented, not treated as the always-animating bug this check targets"
   else
-    record FAIL "true-idle-window" "${idle_delta} new attach(es) over a quiet 5s window — compositor is still producing frames at near-framerate with nothing changing (every frame is an RDP re-encode on real WSLg)"
+    record FAIL "true-idle-window" "${idle_delta} new attach(es) over a quiet 5s window (expected exactly 0) — compositor is still producing frames with nothing changing (every frame is an RDP re-encode on real WSLg)"
   fi
 
   # Liveness + damage sample: a deliberate stimulus (movecursor twice, like
@@ -609,8 +681,14 @@ run_dirty_restart() {
   wait_until_elapsed 4 || true
   local killed_ok=1
   hyprctl_i "${CUR_SIG}" version >/dev/null 2>&1 || killed_ok=0
-  if [[ -z "${CUR_HYPR_PID}" ]]; then
+  # CUR_HYPR_PID is already identity-gated at discovery (wait_for_signature
+  # only accepts a candidate that passes is_our_hyprland); re-checking here
+  # too is a deliberate second look right at the dangerous action, not
+  # redundancy — closes the gap between discovery and this kill actually
+  # firing. Refuses (fails the check) rather than kills on any doubt.
+  if [[ -z "${CUR_HYPR_PID}" ]] || ! is_our_hyprland "${CUR_HYPR_PID}"; then
     killed_ok=0
+    err "dirty-restart-kill9: refusing to kill — pid=${CUR_HYPR_PID:-<unresolved>} did not pass is_our_hyprland"
   else
     # Kill the actual Hyprland process, not CUR_PID (that's `timeout`'s pid
     # — see wait_for_signature's comment on why killing it would only
@@ -626,7 +704,6 @@ run_dirty_restart() {
     fi
   fi
   wait "${CUR_PID}" 2>/dev/null || true
-  CLEANUP_PID=""
   rescue_and_sweep_current
 
   local baseline_out baseline_rc
