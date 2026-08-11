@@ -6,7 +6,7 @@ set -euo pipefail
 # scratch HOME regenerated fresh on every run. Never touches the real
 # ~/.config.
 #
-# Usage: run-hyprland.sh [--log <file>] [--timeout <secs>] [--drm-devices <spec>]
+# Usage: run-hyprland.sh [--log <file>] [--timeout <secs>] [--drm-devices <spec>] [--no-force-shm]
 #   --log <file>          capture Hyprland's stdout+stderr here (default:
 #                         build/rig/hyprland.log). Hyprland's own runtime-dir
 #                         log is copied alongside it as <file>.hypr.log before
@@ -16,6 +16,12 @@ set -euo pipefail
 #                         list. Default is to unset it: that is the A1
 #                         allocator-less baseline, and this machine's card1 is
 #                         not a usable fallback (global-constraints.md).
+#   --no-force-shm         don't set AQ_FORCE_SHM=1 — exercises the real WSLg
+#                         production path instead, where shm presentation is
+#                         reached by auto-detection (host advertises no usable
+#                         dmabuf) rather than the diagnostic override. Default
+#                         (flag absent) keeps AQ_FORCE_SHM=1, as every prior
+#                         task's rig runs relied on.
 #
 # Exit code is `timeout`'s: 124 means Hyprland was still running at the
 # timeout ("survived"); anything else (e.g. 134 = killed by SIGABRT) is how
@@ -33,7 +39,7 @@ log() { echo "[run-hyprland] $*" >&2; }
 err() { echo "[run-hyprland] ERROR: $*" >&2; }
 
 usage() {
-  echo "Usage: $(basename -- "$0") [--log <file>]" >&2
+  echo "Usage: $(basename -- "$0") [--log <file>] [--timeout <secs>] [--drm-devices <spec>] [--no-force-shm]" >&2
   exit 1
 }
 
@@ -110,6 +116,7 @@ main() {
   local log_target="${RIG_DIR}/hyprland.log"
   local run_timeout="${RUN_TIMEOUT_SECS}"
   local drm_devices=""
+  local force_shm=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --log)
@@ -127,6 +134,10 @@ main() {
         [[ $# -ge 2 ]] || usage
         drm_devices="$2"
         shift 2
+        ;;
+      --no-force-shm)
+        force_shm=0
+        shift
         ;;
       *) usage ;;
     esac
@@ -154,6 +165,7 @@ main() {
 
   log "launching Hyprland (timeout ${run_timeout}s) — log: ${log_target}"
   [[ -n "${drm_devices}" ]] && log "AQ_DRM_DEVICES=${drm_devices}"
+  [[ "${force_shm}" -eq 0 ]] && log "AQ_FORCE_SHM unset — auto-detect path"
 
   # HOME/XDG_CONFIG_HOME are the scratch home (never the real ~/.config;
   # --config is also passed explicitly as a second, redundant guarantee of
@@ -193,7 +205,9 @@ main() {
     export XDG_CONFIG_HOME="${SCRATCH_HOME}/.config"
     export WAYLAND_DISPLAY="${SOCKET_NAME}"
     export AQ_NO_KMS_REQUIREMENT=1
-    export AQ_FORCE_SHM=1
+    if [[ "${force_shm}" -eq 1 ]]; then
+      export AQ_FORCE_SHM=1
+    fi
     exec timeout --signal=TERM --kill-after=5 "${run_timeout}" \
       "${PREFIX}/bin/Hyprland" --config "${config_file}"
   ) >"${log_target}" 2>&1; then
