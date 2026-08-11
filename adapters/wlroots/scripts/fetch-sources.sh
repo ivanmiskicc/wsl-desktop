@@ -87,6 +87,30 @@ lock_sha_for() {
 
 # Clone (or verify an existing checkout of) one pinned project. Prints the
 # "<name> <tag> <sha>" lock line for it on stdout.
+#
+# Two complementary defenses against a clone interrupted mid-transfer, which
+# would otherwise leave `dest` existing-but-corrupt and *permanently*
+# trusted by a bare `[[ -d "${dest}" ]]` check every later run — failing
+# the tag/sha verify below (or worse, silently resolving against an
+# unrelated enclosing checkout) until a human manually `rm -rf`s it. Ported
+# from adapters/hyprland/scripts/bootstrap-deps.sh's git_shallow_clone():
+#
+#   1. Detect: if `dest` exists but has no `.git` of its own, or
+#      `git rev-parse --verify -q HEAD` fails in it (not a valid checkout —
+#      e.g. a leftover from a kill/crash mid-clone, or any other
+#      corruption), remove it and re-clone instead of trusting it. The
+#      `-e "${dest}/.git"` precondition matters on its own, not just as a
+#      belt-and-suspenders check: dest lives inside this repo's own working
+#      tree (build/src, under REPO_ROOT), and git's directory discovery
+#      walks up to an *enclosing* repo whenever a subdirectory has no
+#      `.git` of its own — so a bare `git -C "${dest}" rev-parse HEAD`
+#      would silently "succeed" against wsl-desktop's own HEAD even when
+#      dest has no checkout at all, defeating the whole check.
+#   2. Prevent recurrence: clone into a fresh sibling tmp path and rename
+#      into place only once `git clone` itself exits 0, so `dest` can never
+#      come into existence in a partial state to begin with — a kill
+#      mid-clone leaves only the orphaned tmp dir behind, `dest` stays
+#      absent, and the next run cleanly re-clones.
 clone_or_verify() {
   local name="$1" url="$2" tag="$3"
   local dest="${SRC_DIR}/${name}"
@@ -94,6 +118,15 @@ clone_or_verify() {
   if [[ "${REFETCH_NAME}" == "${name}" && -d "${dest}" ]]; then
     log "${name}: --refetch requested, removing ${dest}"
     rm -rf -- "${dest}"
+  fi
+
+  if [[ -d "${dest}" ]]; then
+    if [[ -e "${dest}/.git" ]] && git -C "${dest}" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+      : # valid checkout — fall through to the tag/sha verify below
+    else
+      log "${name}: ${dest} exists but is not a valid git checkout (likely an interrupted clone) — removing and re-cloning"
+      rm -rf -- "${dest}"
+    fi
   fi
 
   if [[ -d "${dest}" ]]; then
@@ -112,7 +145,14 @@ clone_or_verify() {
     log "${name}: already present at ${actual_sha}, skipping clone"
   else
     log "${name}: cloning ${url} @ ${tag} (shallow)"
-    git clone --quiet --branch "${tag}" --depth 1 -- "${url}" "${dest}"
+    local tmp_dest
+    tmp_dest="$(mktemp -u -- "${dest}.tmp.XXXXXX")"
+    if ! git clone --quiet --branch "${tag}" --depth 1 -- "${url}" "${tmp_dest}"; then
+      rm -rf -- "${tmp_dest}"
+      err "${name}: git clone ${url} @ ${tag} failed"
+      exit 1
+    fi
+    mv -- "${tmp_dest}" "${dest}"
   fi
 
   local sha
