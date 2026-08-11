@@ -26,6 +26,17 @@ explicitly told it to be.**
 directory — they shipped with Task 13 in `integration/launcher/` and
 already live at `WSLDESK_HOME` by that task's own install step.
 
+## Delivered key combos (pinned contract)
+
+`super-router.ps1` never delivers a bare F13/F14 into the session — Alt
+stays physically held throughout the whole translation (only Tab/F4
+itself is ever swallowed), so what a bind inside the session actually
+sees is the chord **Alt+F13** (from Alt+Tab) and **Alt+F14** (from
+Alt+F4). Task 16's Hyprland config binds against exactly this:
+`ALT,F13 -> cyclenext`, `ALT,F14 -> killactive`. If either side of that
+contract ever changes — what this script sends, or what Task 16 binds —
+the other side needs to change with it, or the feature silently breaks.
+
 ## Install
 
 1. **`winmode.ps1`** (Linux side): copy it into the same directory as
@@ -123,11 +134,22 @@ and makes no network connections.
 Reverses each row above, in the same order:
 
 ```powershell
-# Stop it if it's running (find the router's own resident process — it
-# is the only powershell.exe you started this way):
-Get-Process powershell | Where-Object { $_.MainWindowTitle -eq '' -and $_.Path -like '*powershell.exe' } | Stop-Process
+# Stop it if it's running -- match by command line, not just process
+# name: every windowless powershell.exe would also catch anything else
+# you happen to have running that way, not just this router.
+Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
+    Where-Object { $_.CommandLine -like '*super-router.ps1*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 # (Simpler and more certain if you know the PID: just close/Ctrl+C the
 # terminal you started it from, or Task Manager -> End Task on it.)
+#
+# CommandLine LIKE-matching can find the QUERYING process itself if the
+# search pattern also happens to appear in ITS OWN command line
+# (docs/traps.md #5). Run interactively, as above, that's not a risk --
+# neither an interactive shell's command line nor `reg add`'s contains
+# the string "super-router.ps1" -- but if you ever wrap this snippet in
+# its own saved .ps1 file, exclude $PID explicitly, same fix traps.md #5
+# describes.
 
 # Remove the autostart registry value (only relevant if you added it):
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v WslDesktopSuperRouter /f
@@ -162,9 +184,12 @@ built in (no `user32.dll`, no `System.Windows.Forms` on Linux .NET — see
 - [ ] Focus the WSLg host window (`msrdc.exe`), press Super: Hyprland receives it (e.g. a `$mainMod`-bound action fires, or `hyprctl` shows Mod4 registering) instead of Windows' own Start Menu appearing.
 - [ ] Focus a normal Windows app (Notepad, Explorer, anything that is not `msrdc.exe`), press Super: normal Windows behavior happens (Start Menu, or whatever you have Super bound to) — proves the router is inert outside the WSLg session, not a global remap.
 - [ ] Inside the WSLg session, Alt+Tab: Windows' own task-switcher UI does **not** appear. Outside the session, Alt+Tab: Windows' own task-switcher works exactly as normal.
+- [ ] **Alt+F4, inside the session**: the WSLg host window does **not** close (the destructive gate-failure case — this is the one that must never regress) and, once Task 16's `ALT,F14 -> killactive` bind is in place, the active window *inside* the session closes instead.
+- [ ] **Alt+F4, outside the session** (e.g. focus Notepad): Notepad closes normally, exactly as unmodified Windows behavior.
 - [ ] Inside the session, Ctrl+Esc: the Windows Start Menu does **not** pop up over it. Outside the session: Ctrl+Esc opens the Start Menu normally.
-- [ ] Stuck-modifier check: inside the session, press and hold Super, switch focus away from `msrdc.exe` (e.g. Alt-Tab or click another window) *while still holding Super down*, then release Super. Afterwards, press Super again (anywhere) and confirm it behaves normally — no phantom held-Super state.
-- [ ] Leave the router running and keep using the WSLg session normally (typing, window switching) for at least a few minutes; re-run the Super/Alt+Tab/Ctrl+Esc checks above afterward. This is the `LowLevelHooksTimeout`-survival check — the 30s self-heal reinstall should mean it never silently goes dead even if Windows drops it once.
+- [ ] Stuck-modifier check (Super): inside the session, press and hold Super, switch focus away from `msrdc.exe` (e.g. Alt-Tab or click another window) *while still holding Super down*, then release Super. Afterwards, press Super again (anywhere) and confirm it behaves normally — no phantom held-Super state.
+- [ ] Stuck-modifier check (Tab and F4 — fix round 1, Critical 2): inside the session, hold Alt and press Tab (or F4), then, *before releasing Tab/F4*, switch focus away from `msrdc.exe` (Alt-Tab to another window, or click one — whichever doesn't require releasing the key you're holding), then release Tab/F4 and Alt. Afterwards, press a **bare** Tab (or F4, no Alt held) somewhere inside the session and confirm it behaves as an ordinary Tab/F4 press — not swallowed, not replayed as F13/F14. (Before the fix-round-1 patch, this exact sequence left the router's internal flag stuck true, so the next bare Tab/F4 press got silently swallowed and replayed as F13/F14 — for F4 specifically, that means an unexpected window close once Task 16's kill-active bind is live.)
+- [ ] Leave the router running and keep using the WSLg session normally (typing, window switching) for at least a few minutes; re-run the Super/Alt+Tab/Alt+F4/Ctrl+Esc checks above afterward. This is the `LowLevelHooksTimeout`-survival check — the 30s self-heal reinstall should mean it never silently goes dead even if Windows drops it once.
 - [ ] Ctrl+Alt+Del still brings up the normal Windows security screen, both inside and outside the session (this key is intentionally untouched).
 
 **winmode.ps1:**
