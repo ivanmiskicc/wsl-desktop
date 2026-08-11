@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 13:34:32 +0200
+Date: Tue, 11 Aug 2026 14:06:43 +0200
 Subject: [PATCH 14/17] allocator/backend: offer a DRM-dumb allocator from the
  Wayland backend
 MIME-Version: 1.0
@@ -15,20 +15,33 @@ backend: a dumb buffer is one coherent kernel mmap, sidestepping Mesa
 d3d12's gbm_bo_map() not being coherent between a write/GL-render and a
 later read map of the same bo.
 
+getAllocators() omits dumbAllocator from the returned vector entirely when
+it's null (the ordinary case on a render-node fd) rather than handing back
+a null entry: Hyprland's PointerManager iterates that vector and calls
+a->type() on every element with no null check of its own, so a null entry
+there is a crash in the pinned consumer, not a graceful signal.
+
+~CWaylandBackend() drops its own strong ref to dumbAllocator before closing
+the fd it wraps, not after: a member field only destructs once the whole
+destructor function returns, which would otherwise leave a window where
+dumbAllocator is still reachable — and a live CDRMDumbBuffer's weak pointer
+to it still locks successfully (see the destructor guard in DRMDumb.cpp) —
+against an fd this backend has already closed.
+
 Also fixes CDRMDumbAllocator::create()'s capability check, needed for this
 to work on vgem (the virtual GEM driver headless/virtual-GPU setups use):
 drmGetCap(DRM_CAP_DUMB_BUFFER) answers ENOTSUP there even though CREATE_DUMB
-works fine — the cap gates on DRIVER_MODESET, which a display-less driver
-never has, regardless of dumb-buffer support. Probe for real support
-instead: allocate and immediately free a throwaway 64x64 buffer.
+works — the cap gates on DRIVER_MODESET, which a display-less driver never
+has, regardless of dumb-buffer support. Probe for real support instead:
+allocate and immediately free a throwaway 64x64 buffer.
 ---
- include/aquamarine/backend/Wayland.hpp |  9 +++++++++
- src/allocator/DRMDumb.cpp              | 17 ++++++++++-------
- src/backend/Wayland.cpp                | 16 +++++++++++++++-
- 3 files changed, 34 insertions(+), 8 deletions(-)
+ include/aquamarine/backend/Wayland.hpp | 12 ++++++++++
+ src/allocator/DRMDumb.cpp              | 17 ++++++++------
+ src/backend/Wayland.cpp                | 32 +++++++++++++++++++++++++-
+ 3 files changed, 53 insertions(+), 8 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 84a19aa..7ad6034 100644
+index 84a19aa..fd904ef 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
 @@ -19,6 +19,7 @@ namespace Aquamarine {
@@ -39,16 +52,19 @@ index 84a19aa..7ad6034 100644
  
      typedef std::function<void(void)> FIdleCallback;
  
-@@ -279,6 +280,14 @@ namespace Aquamarine {
+@@ -279,6 +280,17 @@ namespace Aquamarine {
              std::string nodeName = "";
          } drmState;
  
 +        // Shares drmState.fd with the GBM allocator. Offered alongside it (see
 +        // getAllocators()) so a consumer whose cursor path wants a coherent CPU-mappable
 +        // buffer — Hyprland's cursor:use_cpu_buffer — has somewhere to get one; see
-+        // CWaylandOutput::setCursor(). Null whenever CDRMDumbAllocator::create() refuses
-+        // (no primary node, driver doesn't support dumb buffers) — every caller already
-+        // treats that as "no cpu cursor buffers available".
++        // CWaylandOutput::setCursor(). Null whenever CDRMDumbAllocator::create() refuses (no
++        // primary node, driver doesn't support dumb buffers) — the ORDINARY case on a
++        // render-node fd. getAllocators() omits it from the returned vector entirely in
++        // that case rather than handing back a null entry: Hyprland's PointerManager
++        // iterates that vector and calls a->type() on every element unconditionally, so a
++        // null element there is a crash in the pinned consumer, not a graceful signal.
 +        Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator> dumbAllocator;
 +
          friend class CBackend;
@@ -86,7 +102,7 @@ index ca4d911..09a9990 100644
      auto a  = SP<CDRMDumbAllocator>(new CDRMDumbAllocator(drmfd_, backend_));
      a->self = a;
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 07be6d6..e278f27 100644
+index 07be6d6..1ef41cd 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -1,5 +1,6 @@
@@ -96,15 +112,30 @@ index 07be6d6..e278f27 100644
  #include <wayland.hpp>
  #include <xdg-shell.hpp>
  #include "Shared.hpp"
-@@ -205,6 +206,19 @@ bool Aquamarine::CWaylandBackend::start() {
+@@ -99,6 +100,14 @@ Aquamarine::CWaylandBackend::~CWaylandBackend() {
+         waylandState.display = nullptr;
+     }
+ 
++    // Drop this backend's own strong ref to dumbAllocator before closing the fd it wraps,
++    // not after: a member field destructs only once this whole function returns, which
++    // would otherwise leave a window where dumbAllocator is still reachable (and its weak
++    // pointer in a live CDRMDumbBuffer still locks successfully — see A8) against an fd this
++    // backend has already closed. Resetting here first makes "the allocator is gone" true
++    // before "the fd is closed" becomes true, matching what A8's destructor comment claims.
++    dumbAllocator.reset();
++
+     if (drmState.fd >= 0) {
+         close(drmState.fd);
+         drmState.fd = -1;
+@@ -205,6 +214,19 @@ bool Aquamarine::CWaylandBackend::start() {
          }
      }
  
 +    // Offer a DRM-dumb allocator alongside the GBM one, sharing drmState.fd, so a cursor
 +    // buffer can come from a coherent kernel mmap instead of a GBM bo — see setCursor() for
 +    // why that matters. CDRMDumbAllocator::create() already logs and returns null on any
-+    // failure (no primary node, driver doesn't support dumb buffers); getAllocators() hands
-+    // that null through unchanged, same as the real DRM backend does for its own.
++    // failure (no primary node, driver doesn't support dumb buffers); getAllocators() omits
++    // it from the returned vector in that case rather than handing back a null entry.
 +    if (drmState.fd >= 0) {
 +        dumbAllocator = CDRMDumbAllocator::create(drmState.fd, backend);
 +        if (dumbAllocator)
@@ -116,11 +147,19 @@ index 07be6d6..e278f27 100644
      dispatchEvents();
  
      createOutput();
-@@ -641,7 +655,7 @@ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
+@@ -641,7 +663,15 @@ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
  }
  
  std::vector<SP<IAllocator>> Aquamarine::CWaylandBackend::getAllocators() {
 -    return {backend->primaryAllocator};
++    // dumbAllocator is null on any refusal (no primary node, driver doesn't support dumb
++    // buffers) — the ORDINARY case on a render-node fd. Hyprland's PointerManager iterates
++    // this vector and calls a->type() on every element with no null check of its own
++    // (CSharedPointer::operator-> is an unchecked get()), so a null entry here is a crash
++    // in the pinned consumer, not a graceful "no cpu buffers" signal — omit it outright.
++    if (!dumbAllocator)
++        return {backend->primaryAllocator};
++
 +    return {backend->primaryAllocator, dumbAllocator};
  }
  

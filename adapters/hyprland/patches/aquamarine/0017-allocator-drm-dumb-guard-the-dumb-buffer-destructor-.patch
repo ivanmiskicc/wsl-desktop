@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 13:37:02 +0200
+Date: Tue, 11 Aug 2026 14:09:24 +0200
 Subject: [PATCH 17/17] allocator/drm-dumb: guard the dumb-buffer destructor's
  weak allocator deref
 MIME-Version: 1.0

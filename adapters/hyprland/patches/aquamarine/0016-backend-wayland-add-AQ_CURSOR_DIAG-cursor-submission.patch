@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 13:36:34 +0200
+Date: Tue, 11 Aug 2026 14:08:59 +0200
 Subject: [PATCH 16/17] backend/wayland: add AQ_CURSOR_DIAG cursor-submission
  diagnostics
 MIME-Version: 1.0
@@ -14,20 +14,24 @@ at the buffer's own stride rather than assuming a packed width*4 row —
 this diagnostic is what caught the stride-from-bufLen bug fixed in the
 previous commit (every row past the first sampling padding instead of
 pixels reads back as one uniform, wrong bucket instead of a real cursor
-shape). The dmabuf hardware-import branch logs size/fourcc/stride
-alongside it but says plainly why no histogram is included: reading a
-GPU-side buffer back for diagnostics would risk exactly the write/read
-incoherence (Mesa d3d12's gbm_bo_map) this whole cursor chain exists to
-avoid.
+shape). Bails out before reading if stride*height would exceed the
+buffer's actual length: that mismatch is exactly the condition this
+histogram exists to diagnose, so it has to survive hitting it rather than
+walking off the end of the mmap'd region while doing so.
+
+The dmabuf hardware-import branch logs size/fourcc/stride alongside it but
+says plainly why no histogram is included: reading a GPU-side buffer back
+for diagnostics would risk exactly the write/read incoherence (Mesa
+d3d12's gbm_bo_map) this whole cursor chain exists to avoid.
 ---
- src/backend/Wayland.cpp | 37 +++++++++++++++++++++++++++++++++++++
- 1 file changed, 37 insertions(+)
+ src/backend/Wayland.cpp | 47 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
 
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 2b17379..92696f4 100644
+index b31232c..f5c70e0 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -1420,6 +1420,33 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
+@@ -1436,6 +1436,43 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
      sched.frameReady.emit();
  }
  
@@ -37,9 +41,19 @@ index 2b17379..92696f4 100644
 +// bug, where every row past the first sampled padding instead of pixel data and the
 +// histogram came back as one uniform (wrong) bucket instead of a real cursor shape.
 +static void logCursorDiagCPU(Hyprutils::Memory::CWeakPointer<CBackend> backend, const std::string& outputName, const Vector2D& size, uint32_t format, uint32_t stride,
-+                              const uint8_t* data) {
++                              const uint8_t* data, size_t bufLen) {
 +    size_t     opaque = 0, partial = 0, transparent = 0;
 +    const auto W = (size_t)size.x, H = (size_t)size.y;
++
++    // The exact bug this histogram exists to catch (a stride that doesn't match the real
++    // row pitch) is also the exact condition that would make walking H rows at `stride`
++    // read past the end of the bufLen-sized mapping — bail instead of risking a read past
++    // an mmap'd region's last page.
++    if ((size_t)stride * H > bufLen) {
++        backend->log(AQ_LOG_ERROR, std::format("AQ_CURSOR_DIAG: Output {}: {}x{} {} cursor, stride {} * height {} exceeds the buffer's {} bytes — skipping the histogram read",
++                                               outputName, (int)size.x, (int)size.y, fourccToName(format), stride, (int)size.y, bufLen));
++        return;
++    }
 +
 +    for (size_t y = 0; y < H; ++y) {
 +        const uint8_t* row = data + y * stride;
@@ -61,18 +75,18 @@ index 2b17379..92696f4 100644
  bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
      if (!buffer) {
          cursorState.cursorBuffer.reset();
-@@ -1480,6 +1507,10 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1496,6 +1533,10 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
          }
  
          memcpy(data, pixelData, bufLen);
 +
 +        if (envEnabled("AQ_CURSOR_DIAG"))
-+            logCursorDiagCPU(backend->backend, name, size, format, stride, (const uint8_t*)data);
++            logCursorDiagCPU(backend->backend, name, size, format, stride, (const uint8_t*)data, bufLen);
 +
          munmap(data, bufLen);
  
          auto pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(fd, bufLen));
-@@ -1514,6 +1545,12 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1530,6 +1571,12 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
              return false;
          }
  
