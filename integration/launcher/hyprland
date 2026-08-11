@@ -1,0 +1,520 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# hyprland — the wsl-desktop launcher. Installed by users to ~/.local/bin
+# (docs/traps.md #1: Hyprland's own `ninja install` writes an sbin
+# `hyprland` symlink, and `cp` ONTO a symlink overwrites its TARGET — `rm`
+# that symlink first, and this launcher must never live anywhere Hyprland's
+# own install could shadow it).
+#
+# Implements, in order, exactly the 9 steps in
+# .superpowers/sdd/2026-08-10-hyprland-wslg-v0.1/task-13-brief.md:
+#   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
+#   2. modprobe vgem if /dev/dri/card0 is missing (sudo -n, never prompts)
+#   3. replace a symlinked /tmp/.X11-unix with a real 1777 dir + bind-mount
+#      WSLg's own X0 socket back into it
+#   4. export AQ_NO_KMS_REQUIREMENT, AQ_DRM_DEVICES
+#   5. query the Windows PRIMARY display's real mode (get-display-mode.ps1)
+#      and export AQ_WAYLAND_MODE
+#   6. probe libaquamarine for the A7 dumb-allocator marker and generate
+#      the cursor config accordingly
+#   7. GPU auto-detect: d3d12 (real WSL GPU passthrough) vs llvmpipe
+#   8. schedule a background retry loop that un-minimizes and positions
+#      the WSLg host window, then hands off to winmode.ps1 (Task 14) for
+#      borderless-fullscreen
+#   9. exec start-hyprland (upstream supervisor) if present, else exec
+#      Hyprland
+#
+# Dry-run contract (WSLDESK_DRY_RUN=1): every env var this script would
+# export is printed to stdout as `EXPORT name=value`; every side effect
+# (sudo, file writes, PowerShell calls, backgrounding, the final exec) is
+# printed as `ACTION <description>` instead of being performed; the script
+# then exits 0 without doing anything side-effectful. The one exception is
+# step 1: a missing WAYLAND_DISPLAY is an environment precondition failure,
+# not a side effect, and is refused (clear message, nonzero exit)
+# identically in dry-run and real runs.
+#
+# Decision logic (does libaquamarine have the cursor marker? is a d3d12
+# driver present? is /dev/dri/card0 there?) always runs for real, even
+# under WSLDESK_DRY_RUN=1 — only the resulting SIDE EFFECTS are swapped for
+# ACTION/EXPORT announcements. This is what lets tests/launcher-dryrun.sh
+# exercise the actual branching code instead of re-implementing it.
+#
+# Env var overrides:
+#   WSLDESK_MODE=WxH@Hz     skip the Windows display-mode query, use this
+#   WSLDESK_SCALE=<float>   monitor scale in the generated config (default 1)
+#   WSLDESK_DRY_RUN=1       dry-run contract, see above
+#   WSLDESK_HOME=<dir>      where the .ps1 companion scripts live (default
+#                           ${XDG_DATA_HOME:-~/.local/share}/wsl-desktop)
+#   HYPRLAND_FORCE_SOFTWARE=1  skip GPU auto-detect, force llvmpipe
+# Test-only hooks (see tests/launcher-dryrun.sh, never meant for real use):
+#   WSLDESK_TEST_DXG=1              force the GPU auto-detect d3d12 branch
+#   WSLDESK_D3D12_DRI_DRIVER=<path> override the d3d12 dri driver search
+#   WSLDESK_TEST_LIBAQUAMARINE=<path> override the libaquamarine.so search
+#
+# Windows interop (get-display-mode.ps1, restore-window.ps1, winmode.ps1)
+# is always invoked as `powershell.exe -NoProfile -ExecutionPolicy Bypass
+# -File <path>`, NEVER `-Command` (global-constraints.md: quoting breaks
+# Add-Type silently with a false pass), and always behind a
+# `command -v powershell.exe` guard so this script degrades with a clear
+# error off-WSL instead of a raw "command not found".
+
+log() { echo "[hyprland] $*" >&2; }
+err() { echo "[hyprland] ERROR: $*" >&2; }
+
+is_dry_run() { [[ "${WSLDESK_DRY_RUN:-0}" == "1" ]]; }
+
+# announce_action / set_env write the dry-run contract's two line shapes to
+# stdout (the "product" of a dry run, kept separate from log()/err()'s
+# stderr diagnostics so a test can reliably parse just the contract lines).
+announce_action() { echo "ACTION $*"; }
+
+set_env() {
+  local name="$1" value="$2"
+  if is_dry_run; then
+    echo "EXPORT ${name}=${value}"
+  else
+    export "${name}=${value}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+WSLDESK_HOME="${WSLDESK_HOME:-${XDG_DATA_HOME:-${HOME}/.local/share}/wsl-desktop}"
+GET_DISPLAY_MODE_PS1="${WSLDESK_HOME}/get-display-mode.ps1"
+RESTORE_WINDOW_PS1="${WSLDESK_HOME}/restore-window.ps1"
+WINMODE_PS1="${WSLDESK_HOME}/winmode.ps1"
+
+GENERATED_CONF="${HOME}/.config/hypr/wsl-generated.conf"
+X11_UNIX="/tmp/.X11-unix"
+CARD0="/dev/dri/card0"
+DXG_DEVICE="/dev/dxg"
+WSL_LIB_DIR="/usr/lib/wsl/lib"
+WINDOW_TITLE_PATTERN="aquamarine - WAYLAND*"
+WINDOW_RESTORE_MAX_ATTEMPTS=30
+WINDOW_RESTORE_RETRY_INTERVAL=1
+
+# Dry-run-only stand-in for the real display mode: never seen by a real
+# run (which either uses WSLDESK_MODE or the actual PowerShell query), it
+# exists purely so `EXPORT AQ_WAYLAND_MODE=...` has a deterministic value a
+# test can assert on without WSL/powershell.exe present.
+DRY_RUN_MODE_PLACEHOLDER="1920x1080@60"
+
+# ---------------------------------------------------------------------------
+# PowerShell interop
+# ---------------------------------------------------------------------------
+
+# invoke_powershell_ps1 <script> [args...] — returns 2 if powershell.exe is
+# not on PATH (off-WSL / interop unavailable), otherwise runs the script
+# and returns its exit code. Always -File, never -Command.
+invoke_powershell_ps1() {
+  local script="$1"
+  shift
+  if ! command -v powershell.exe >/dev/null 2>&1; then
+    return 2
+  fi
+  local win_path="${script}"
+  if command -v wslpath >/dev/null 2>&1; then
+    win_path="$(wslpath -w -- "${script}" 2>/dev/null || printf '%s' "${script}")"
+  fi
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${win_path}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: refuse without WAYLAND_DISPLAY
+# ---------------------------------------------------------------------------
+
+step1_require_wslg() {
+  if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    err "WAYLAND_DISPLAY is not set — WSLg does not appear to be available."
+    err "This launcher only runs inside a WSL2 distro with WSLg enabled (Windows 11, or Windows 10 21H2+ with WSLg installed)."
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 2: modprobe vgem if /dev/dri/card0 is missing
+# ---------------------------------------------------------------------------
+
+print_vgem_sudoers_hint() {
+  cat >&2 <<EOF
+  If sudo prompts for a password even with -n, add a sudoers rule (via
+  'sudo visudo -f /etc/sudoers.d/wsl-desktop') along the lines of:
+    $(id -un) ALL=(root) NOPASSWD: /usr/sbin/modprobe vgem
+EOF
+}
+
+step2_ensure_vgem() {
+  if [[ ! -e "${CARD0}" ]]; then
+    if is_dry_run; then
+      announce_action "sudo -n modprobe vgem (${CARD0} is missing)"
+    elif sudo -n modprobe vgem 2>/dev/null; then
+      log "loaded the vgem kernel module"
+    else
+      err "${CARD0} is missing and 'sudo -n modprobe vgem' failed (no passwordless sudo, or modprobe itself failed)."
+      err "To fix this permanently, create /etc/modules-load.d/vgem.conf containing a single line: vgem"
+      err "then, from Windows PowerShell (NOT inside WSL): wsl --shutdown — and start this distro again."
+      print_vgem_sudoers_hint
+    fi
+  fi
+
+  # card0 readable requires group 'video' + a full 'wsl --shutdown' after
+  # usermod (group membership doesn't apply to a running session) — detect
+  # and instruct once, don't loop waiting for it.
+  if [[ -e "${CARD0}" && ! -r "${CARD0}" ]] && ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx video; then
+    err "${CARD0} exists but is not readable by $(id -un) — you are not in the 'video' group."
+    err "Fix: sudo usermod -aG video $(id -un)"
+    err "Group membership only takes effect after a full WSL restart — from Windows PowerShell: wsl --shutdown — then start this distro again."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: /tmp/.X11-unix — real 1777 dir + WSLg's X0 socket bind-mounted in
+# ---------------------------------------------------------------------------
+
+print_x11_unix_sudoers_hint() {
+  cat >&2 <<EOF
+  If sudo prompts for a password even with -n, add a sudoers rule (via
+  'sudo visudo -f /etc/sudoers.d/wsl-desktop') covering:
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/rm -f ${X11_UNIX}, /usr/bin/mkdir -m 1777 ${X11_UNIX}, /usr/bin/mount --bind * ${X11_UNIX}
+EOF
+}
+
+# Hyprland lstat()s /tmp/.X11-unix and rejects a symlink — a deliberate
+# symlink-attack guard that must never be patched out. WSLg ships that path
+# AS a symlink into a read-only tmpfs, so every start replaces it with a
+# real, world-writable-sticky directory and bind-mounts WSLg's real socket
+# dir back inside so WSLg's own X apps keep working. /tmp is fresh every
+# WSL boot, so this runs unconditionally on every launch.
+step3_fix_x11_unix() {
+  if [[ ! -L "${X11_UNIX}" ]]; then
+    log "${X11_UNIX} is not a symlink — nothing to fix."
+    return 0
+  fi
+
+  local real_target
+  real_target="$(readlink -f -- "${X11_UNIX}" 2>/dev/null || true)"
+  if [[ -z "${real_target}" || ! -d "${real_target}" ]]; then
+    err "${X11_UNIX} is a symlink but its target ('${real_target}') is not a usable directory — leaving it alone. XWayland/X11 apps may not work."
+    return 0
+  fi
+
+  if is_dry_run; then
+    announce_action "remove the symlink ${X11_UNIX} -> ${real_target}"
+    announce_action "create a real 1777 directory at ${X11_UNIX}"
+    announce_action "sudo -n mount --bind ${real_target} ${X11_UNIX} (rebind WSLg's own X0 socket)"
+    return 0
+  fi
+
+  if ! sudo -n rm -f -- "${X11_UNIX}" 2>/dev/null || ! sudo -n mkdir -m 1777 -- "${X11_UNIX}" 2>/dev/null; then
+    err "could not replace ${X11_UNIX} with a real directory (sudo -n failed) — XWayland/X11 apps may not work until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    return 0
+  fi
+  if ! sudo -n mount --bind -- "${real_target}" "${X11_UNIX}" 2>/dev/null; then
+    err "could not bind-mount ${real_target} onto ${X11_UNIX} (sudo -n failed) — WSLg's own X11 apps may stop working until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    return 0
+  fi
+  log "replaced the ${X11_UNIX} symlink with a real 1777 dir, bind-mounted WSLg's X0 socket back in"
+}
+
+# ---------------------------------------------------------------------------
+# Step 4: AQ_NO_KMS_REQUIREMENT / AQ_DRM_DEVICES
+# ---------------------------------------------------------------------------
+
+step4_export_aq_core() {
+  set_env AQ_NO_KMS_REQUIREMENT 1
+  set_env AQ_DRM_DEVICES "${CARD0}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 5: Windows display mode query -> AQ_WAYLAND_MODE
+# ---------------------------------------------------------------------------
+
+RESULT_MODE=""
+
+step5_query_mode() {
+  if [[ -n "${WSLDESK_MODE:-}" ]]; then
+    if [[ ! "${WSLDESK_MODE}" =~ ^[0-9]+x[0-9]+@[0-9]+$ ]]; then
+      err "WSLDESK_MODE='${WSLDESK_MODE}' is not in WxH@Hz form."
+      exit 1
+    fi
+    RESULT_MODE="${WSLDESK_MODE}"
+    return 0
+  fi
+
+  if is_dry_run; then
+    # WMI lies about both resolution and refresh — get-display-mode.ps1
+    # uses EnumDisplaySettings via P/Invoke instead. Never actually
+    # invoked in dry-run; see DRY_RUN_MODE_PLACEHOLDER above.
+    announce_action "query the Windows primary display's real mode via powershell.exe -File get-display-mode.ps1 (EnumDisplaySettings, not WMI)"
+    RESULT_MODE="${DRY_RUN_MODE_PLACEHOLDER}"
+    return 0
+  fi
+
+  local out rc
+  out="$(invoke_powershell_ps1 "${GET_DISPLAY_MODE_PS1}")"
+  rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    err "powershell.exe not found on PATH — this launcher only works inside WSL with Windows interop enabled."
+    err "Set WSLDESK_MODE=WxH@Hz to skip this query and run anyway."
+    exit 1
+  elif [[ "${rc}" -ne 0 ]]; then
+    err "get-display-mode.ps1 failed (exit ${rc}). Set WSLDESK_MODE=WxH@Hz to override and skip this query."
+    exit 1
+  fi
+
+  out="$(printf '%s' "${out}" | tr -d '\r\n ')"
+  if [[ ! "${out}" =~ ^[0-9]+x[0-9]+@[0-9]+$ ]]; then
+    err "get-display-mode.ps1 returned unexpected output: '${out}'"
+    exit 1
+  fi
+  RESULT_MODE="${out}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 6: cursor config — probe libaquamarine for the A7 dumb-allocator
+# marker, write the generated hyprland config (monitor + cursor, both
+# multi-line blocks — hyprlang silently ignores one-line `block{key=val}`,
+# docs/traps.md #3)
+# ---------------------------------------------------------------------------
+
+# find_libaquamarine — prints the resolved path to libaquamarine.so on
+# stdout, or fails. Never assumes a fixed install layout: prefers asking
+# the dynamic linker what the installed Hyprland binary actually links
+# against (works whether it was built into this repo's build/prefix or
+# installed system-wide by a future package), falls back to a couple of
+# common layouts, then to the system ldconfig cache.
+find_libaquamarine() {
+  if [[ -n "${WSLDESK_TEST_LIBAQUAMARINE:-}" ]]; then
+    printf '%s\n' "${WSLDESK_TEST_LIBAQUAMARINE}"
+    return 0
+  fi
+
+  local hypr_bin lib prefix_dir
+  hypr_bin="$(command -v Hyprland 2>/dev/null || true)"
+
+  if [[ -n "${hypr_bin}" ]] && command -v ldd >/dev/null 2>&1; then
+    lib="$(ldd -- "${hypr_bin}" 2>/dev/null | awk '/libaquamarine\.so/ {print $3; exit}')"
+    if [[ -n "${lib}" && -e "${lib}" ]]; then
+      printf '%s\n' "${lib}"
+      return 0
+    fi
+  fi
+
+  if [[ -n "${hypr_bin}" ]]; then
+    prefix_dir="$(cd -- "$(dirname -- "${hypr_bin}")/.." >/dev/null 2>&1 && pwd)"
+    for lib in "${prefix_dir}/lib/libaquamarine.so" "${prefix_dir}/lib64/libaquamarine.so"; do
+      if [[ -e "${lib}" ]]; then
+        printf '%s\n' "${lib}"
+        return 0
+      fi
+    done
+  fi
+
+  if command -v ldconfig >/dev/null 2>&1; then
+    lib="$(ldconfig -p 2>/dev/null | awk '/libaquamarine\.so/ {print $NF; exit}')"
+    if [[ -n "${lib}" && -e "${lib}" ]]; then
+      printf '%s\n' "${lib}"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# probe_hardware_cursor_supported — the A7 patch logs the literal string
+# "aq-dumb-wayland" unconditionally (both the available and unavailable
+# branches), so it lands in libaquamarine.so's string table regardless of
+# runtime log level. PROBE, don't assume: only report hardware-cursor
+# support if the marker is actually there.
+#
+# Trap (task-13-brief.md): `strings ... | grep -q` SIGPIPEs under
+# pipefail once grep exits at its first match, and that SIGPIPE reads as
+# failure here. `grep -c` always drains its input (it has to, to count
+# every match), so the pipe is never closed early.
+probe_hardware_cursor_supported() {
+  local lib count
+  lib="$(find_libaquamarine)" || return 1
+  command -v strings >/dev/null 2>&1 || return 1
+  count="$(strings -- "${lib}" 2>/dev/null | grep -c "aq-dumb-wayland" || true)"
+  [[ "${count}" -gt 0 ]]
+}
+
+step6_write_generated_config() {
+  local mode="$1" scale="$2"
+  local cursor_block have_marker=0
+
+  if probe_hardware_cursor_supported; then
+    have_marker=1
+    cursor_block=$'cursor {\n    use_cpu_buffer = 1\n}'
+    log "cursor: aq-dumb-wayland marker found in libaquamarine — hardware cursor (use_cpu_buffer)"
+  else
+    cursor_block=$'cursor {\n    no_hardware_cursors = true\n}'
+    log "cursor: aq-dumb-wayland marker not found (or libaquamarine could not be located) — software cursor fallback"
+  fi
+
+  if is_dry_run; then
+    if [[ "${have_marker}" -eq 1 ]]; then
+      announce_action "write ${GENERATED_CONF} (monitor = WAYLAND-1, ${mode}, 0x0, ${scale}; hardware cursor)"
+    else
+      announce_action "write ${GENERATED_CONF} (monitor = WAYLAND-1, ${mode}, 0x0, ${scale}; software-cursor fallback)"
+    fi
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "${GENERATED_CONF}")"
+  # Explicit WxH@Hz, never `preferred`: seeding just the mode isn't enough
+  # — a `preferred` rule builds a CUSTOM mode from the host's size event,
+  # and custom modes default to 60Hz regardless of the real refresh rate.
+  cat >"${GENERATED_CONF}" <<EOF
+# Generated by the wsl-desktop launcher on every start — DO NOT EDIT.
+# source this file from your own hyprland.conf:
+#   source = ~/.config/hypr/wsl-generated.conf
+
+monitor = WAYLAND-1, ${mode}, 0x0, ${scale}
+
+${cursor_block}
+EOF
+  log "wrote ${GENERATED_CONF}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 7: GPU auto-detect
+# ---------------------------------------------------------------------------
+
+find_d3d12_dri_driver() {
+  if [[ -n "${WSLDESK_D3D12_DRI_DRIVER:-}" ]]; then
+    if [[ -e "${WSLDESK_D3D12_DRI_DRIVER}" ]]; then
+      printf '%s\n' "${WSLDESK_D3D12_DRI_DRIVER}"
+      return 0
+    fi
+    return 1
+  fi
+
+  local -a candidates=(
+    /usr/lib/x86_64-linux-gnu/dri/d3d12_dri.so
+    /usr/lib64/dri/d3d12_dri.so
+    /usr/lib/dri/d3d12_dri.so
+    "${WSL_LIB_DIR}/dri/d3d12_dri.so"
+  )
+  [[ -n "${LIBGL_DRIVERS_PATH:-}" ]] && candidates+=("${LIBGL_DRIVERS_PATH}/d3d12_dri.so")
+
+  local c
+  for c in "${candidates[@]}"; do
+    if [[ -e "${c}" ]]; then
+      printf '%s\n' "${c}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+gpu_supports_d3d12() {
+  # WSLDESK_TEST_DXG=1 is a test-only hook (tests/launcher-dryrun.sh): it
+  # forces this decision to the d3d12 branch without a real /dev/dxg, so
+  # the dry-run tests exercise this function's real branching logic rather
+  # than duplicating it.
+  if [[ "${WSLDESK_TEST_DXG:-0}" == "1" ]]; then
+    return 0
+  fi
+  [[ -e "${DXG_DEVICE}" ]] || return 1
+  [[ -d "${WSL_LIB_DIR}" ]] || return 1
+  find_d3d12_dri_driver >/dev/null || return 1
+}
+
+step7_gpu_autodetect() {
+  if [[ "${HYPRLAND_FORCE_SOFTWARE:-0}" != "1" ]] && gpu_supports_d3d12; then
+    log "GPU auto-detect: d3d12 available — hardware rendering"
+    set_env LD_LIBRARY_PATH "${WSL_LIB_DIR}"
+    set_env MESA_LOADER_DRIVER_OVERRIDE d3d12
+    set_env GALLIUM_DRIVER d3d12
+    set_env HYPRLAND_EGL_PREFER_GBM 1
+    set_env HYPRLAND_IMPLICIT_FINISH 1
+  else
+    log "GPU auto-detect: no d3d12 (or HYPRLAND_FORCE_SOFTWARE=1) — llvmpipe (software rendering)"
+    set_env HYPRLAND_FORCE_SOFTWARE 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 8: background window restore -> winmode.ps1 fullscreen
+# ---------------------------------------------------------------------------
+
+step8_schedule_window_restore() {
+  if is_dry_run; then
+    announce_action "background retry loop (up to ${WINDOW_RESTORE_MAX_ATTEMPTS}x, ${WINDOW_RESTORE_RETRY_INTERVAL}s apart): restore-window.ps1 (find '${WINDOW_TITLE_PATTERN}', SW_RESTORE, position, foreground), then winmode.ps1 fullscreen"
+    return 0
+  fi
+
+  if ! command -v powershell.exe >/dev/null 2>&1; then
+    log "powershell.exe not found — skipping window restore/fullscreen (the compositor will still start; its window may stay minimized)"
+    return 0
+  fi
+
+  # Backgrounded and disowned so it survives step 9's exec: exec replaces
+  # only this process's own image, it never touches already-forked
+  # children, but disown keeps this shell's job control from waiting on it.
+  (
+    attempt=0
+    while [[ "${attempt}" -lt "${WINDOW_RESTORE_MAX_ATTEMPTS}" ]]; do
+      if invoke_powershell_ps1 "${RESTORE_WINDOW_PS1}" >/dev/null 2>&1; then
+        if [[ -f "${WINMODE_PS1}" ]]; then
+          invoke_powershell_ps1 "${WINMODE_PS1}" fullscreen >/dev/null 2>&1 || true
+        fi
+        exit 0
+      fi
+      attempt=$((attempt + 1))
+      sleep "${WINDOW_RESTORE_RETRY_INTERVAL}"
+    done
+  ) &
+  disown
+}
+
+# ---------------------------------------------------------------------------
+# Step 9: exec the compositor
+# ---------------------------------------------------------------------------
+
+step9_exec_compositor() {
+  if is_dry_run; then
+    if command -v start-hyprland >/dev/null 2>&1; then
+      announce_action "exec start-hyprland"
+    else
+      announce_action "exec Hyprland"
+    fi
+    exit 0
+  fi
+
+  if command -v start-hyprland >/dev/null 2>&1; then
+    exec start-hyprland
+  fi
+  exec Hyprland
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  step1_require_wslg
+  step2_ensure_vgem
+  step3_fix_x11_unix
+  step4_export_aq_core
+
+  step5_query_mode
+  local mode="${RESULT_MODE}"
+  local scale="${WSLDESK_SCALE:-1}"
+  if [[ ! "${scale}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    err "WSLDESK_SCALE='${scale}' is not a number."
+    exit 1
+  fi
+  set_env AQ_WAYLAND_MODE "${mode}"
+
+  step6_write_generated_config "${mode}" "${scale}"
+  step7_gpu_autodetect
+  step8_schedule_window_restore
+  step9_exec_compositor
+}
+
+main "$@"
