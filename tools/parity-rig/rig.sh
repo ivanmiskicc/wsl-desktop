@@ -7,9 +7,13 @@ set -euo pipefail
 # XDG_RUNTIME_DIR. See docs/parity-rig.md for why this reproduces WSLg's
 # constraint set and how the two backends below differ.
 #
-#   rig.sh start [--rdp]   # headless (default, automation) or rdp (eyeball
+#   rig.sh start [--rdp] [--width N] [--height N]
+#                          # headless (default, automation) or rdp (eyeball
 #                          # checks via view.sh; also the real compositor ->
-#                          # RDP transport hop WSLg itself uses)
+#                          # RDP transport hop WSLg itself uses). Size
+#                          # defaults to 1920x1080; pass a different one to
+#                          # prove a client tracks the host instead of a
+#                          # hardcoded mode.
 #   rig.sh stop
 #   rig.sh status
 #
@@ -38,7 +42,7 @@ log() { echo "[rig] $*" >&2; }
 err() { echo "[rig] ERROR: $*" >&2; }
 
 usage() {
-  echo "Usage: $(basename -- "$0") start [--rdp] | stop | status" >&2
+  echo "Usage: $(basename -- "$0") start [--rdp] [--width N] [--height N] | stop | status" >&2
   exit 1
 }
 
@@ -185,7 +189,7 @@ do_stop() {
 }
 
 do_start() {
-  local rdp_mode="$1"
+  local rdp_mode="$1" width="$2" height="$3"
 
   require_runtime_dir
   check_prereqs
@@ -209,11 +213,11 @@ do_start() {
     ensure_certs
     cmd+=(--backend=rdp --address="${RDP_ADDRESS}" --port="${RDP_PORT}"
       --rdp-tls-cert="${CERT_FILE}" --rdp-tls-key="${KEY_FILE}"
-      --width=1920 --height=1080)
-    log "starting weston (rdp backend) — socket=${SOCKET_NAME} listen=${RDP_ADDRESS}:${RDP_PORT}"
+      --width="${width}" --height="${height}")
+    log "starting weston (rdp backend) — socket=${SOCKET_NAME} listen=${RDP_ADDRESS}:${RDP_PORT} size=${width}x${height}"
   else
-    cmd+=(--backend=headless --width=1920 --height=1080)
-    log "starting weston (headless backend) — socket=${SOCKET_NAME}"
+    cmd+=(--backend=headless --width="${width}" --height="${height}")
+    log "starting weston (headless backend) — socket=${SOCKET_NAME} size=${width}x${height}"
   fi
 
   : >"${LOG_FILE}"
@@ -251,17 +255,27 @@ main() {
 
   case "${action}" in
     start)
-      local rdp_mode=0
+      local rdp_mode=0 width=1920 height=1080
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --rdp)
             rdp_mode=1
             shift
             ;;
+          --width)
+            [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || usage
+            width="$2"
+            shift 2
+            ;;
+          --height)
+            [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || usage
+            height="$2"
+            shift 2
+            ;;
           *) usage ;;
         esac
       done
-      do_start "${rdp_mode}"
+      do_start "${rdp_mode}" "${width}" "${height}"
       ;;
     stop)
       [[ $# -eq 0 ]] || usage

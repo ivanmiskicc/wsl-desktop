@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 08:43:58 +0200
-Subject: [PATCH 01/10] backend: fall back to AQ_DRM_DEVICES when no
+Subject: [PATCH 01/13] backend: fall back to AQ_DRM_DEVICES when no
  implementation offers a DRM fd
 
 CBackend::start() only ever creates the primary GBM allocator from a DRM

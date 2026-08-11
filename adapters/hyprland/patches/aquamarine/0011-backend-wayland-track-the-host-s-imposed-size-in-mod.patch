@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 12:13:52 +0200
+Subject: [PATCH 11/13] backend/wayland: track the host's imposed size in
+ modes[0]
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+configure 0x0 means "you choose": fall back to modes[0] instead of a
+hardcoded 1280x720, and keep modes[0]'s pixelSize in sync with every
+xdg_toplevel.configure (not just the first) so a consumer's fixed
+monitor rule converges on the host's size instead of fighting it
+forever.
+
+modes[0] is created lazily, from inside the configure handlers,
+never from the constructor: IOutput::preferredMode() returns the
+first preferred entry in modes, and a consumer can call it as soon as
+events.newOutput fires — which happens on this backend's own idle
+queue, independent of any round trip to the host. Populating modes
+eagerly hands the consumer a mode to commit against before the host
+has sent a single byte back, which is exactly the never-attach-
+before-first-configure violation this series exists to prevent.
+Verified against a live host: it produces three unconfigured commits
+and then WSLg's fatal "xdg_surface has never been configured",
+silently killing the connection. Deferring modes[0]'s creation to the
+configure handlers keeps it empty for exactly as long as it was
+before this change.
+---
+ include/aquamarine/backend/Wayland.hpp |  1 +
+ src/backend/Wayland.cpp                | 47 ++++++++++++++++++++++----
+ 2 files changed, 42 insertions(+), 6 deletions(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index 4088d02..2b30efe 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -94,6 +94,7 @@ namespace Aquamarine {
+         SSHMSlot*                                         acquireSHMSlot();
+ 
+         void                                              announceConfiguredSize();
++        void                                              ensureDefaultMode();
+         void                                              onFrameDone();
+         void                                              onEnter(Hyprutils::Memory::CSharedPointer<CCWlPointer> pointer, uint32_t serial);
+ 
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 44a36fe..802bc2c 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -676,10 +676,13 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+ 
+         // A host is supposed to send the role configure first, but one that opens with a
+         // bare xdg_surface.configure would otherwise leave configuredSize at 0x0, which is
+-        // not a mode anything can render into. Same default the toplevel handler applies.
++        // not a mode anything can render into. PROTOCOL: xdg_toplevel.configure with 0x0
++        // means "you choose" — modes[0] is that choice, never a hardcoded size. Same
++        // fallback the toplevel handler applies.
+         if (!waylandState.configured && !waylandState.sizeDirty) {
+-            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configured with no toplevel size, using default hardcoded 1280x720", name));
+-            waylandState.configuredSize = {1280, 720};
++            ensureDefaultMode();
++            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configured with no toplevel size, falling back to {}", name, modes[0]->pixelSize));
++            waylandState.configuredSize = modes[0]->pixelSize;
+             waylandState.sizeDirty      = true;
+         }
+ 
+@@ -704,14 +707,27 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+ 
+     waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
+         backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
++
++        // PROTOCOL: 0x0 means "you choose" — fall back to modes[0], never a hardcoded size.
+         if (w == 0 || h == 0) {
+-            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: w/h is 0, sending default hardcoded 1280x720", name));
+-            w = 1280;
+-            h = 720;
++            ensureDefaultMode();
++            w = (int32_t)modes[0]->pixelSize.x;
++            h = (int32_t)modes[0]->pixelSize.y;
++            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: w/h is 0, falling back to {}x{}", name, w, h));
+         }
+ 
+         waylandState.configuredSize = {w, h};
+ 
++        // The preferred mode has to track the host, not the other way round: a consumer
++        // whose monitor rule pins an exact size (rather than "preferred") searches modes for
++        // a match, and if modes[0] never moved off its seed value that match never happens —
++        // every buffer gets withheld below because the sizes never agree, and nothing ever
++        // renders. Updating it here, unconditionally, on every toplevel configure (not just
++        // the first, and not only the 0x0 case above, hence the belt-and-suspenders call) is
++        // what lets a resizable WSLg RDP window keep working.
++        ensureDefaultMode();
++        modes[0]->pixelSize = {w, h};
++
+         // Record only. A role configure is half of a configure sequence; the
+         // xdg_surface.configure that closes it carries the serial to ack, and the
+         // consumer's reaction to a new size IS a synchronous render and commit. Announcing
+@@ -752,6 +768,25 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+         waylandState.surface->sendDestroy();
+ }
+ 
++// Lazily creates modes[0] the first time a configure handler needs it — deliberately NOT
++// done in the constructor. IOutput::preferredMode() returns the first entry in modes marked
++// preferred, and a consumer's newOutput handling can call it as soon as events.newOutput
++// fires, which happens on this backend's idle queue independent of any wire round trip —
++// i.e. potentially before the host has sent a single byte back. A modes[0] that already
++// exists at that point hands the consumer a mode to commit against before the first
++// xdg_surface.configure has even arrived, which is precisely the never-attach-before-
++// configure violation this whole patch exists to prevent (verified against a live host: it
++// produces exactly three unconfigured commits, then WSLg's fatal "xdg_surface has never
++// been configured" and a silently dead connection). Calling this from inside the configure
++// handlers instead means modes stays empty for exactly as long as it did before this
++// existed, and only gains an entry once there is real configure activity to hang it off of.
++void Aquamarine::CWaylandOutput::ensureDefaultMode() {
++    if (!modes.empty())
++        return;
++
++    modes.emplace_back(makeShared<SOutputMode>(SOutputMode{.pixelSize = {1280, 720}, .refreshRate = 60000, .preferred = true}));
++}
++
+ // Hand the consumer the size the host last configured us at, and kick a frame for it. The
+ // frame goes out synchronously rather than through scheduleFrame's idle: the consumer
+ // expects events.frame in the same dispatch cycle as the configure, and deferring races

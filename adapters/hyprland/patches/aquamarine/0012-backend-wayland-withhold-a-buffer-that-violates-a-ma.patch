@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 12:15:03 +0200
+Subject: [PATCH 12/13] backend/wayland: withhold a buffer that violates a
+ mandatory size
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A maximized or fullscreen xdg_toplevel imposes a MANDATORY size on
+WSLg: committing a buffer of any other size is a fatal protocol error
+4, not a recoverable warning. Parse the states array in
+xdg_toplevel.configure for XDG_TOPLEVEL_STATE_MAXIMIZED/FULLSCREEN,
+remember the size that goes with it, and withhold commit()'s buffer
+for as long as the pending state disagrees with it — reusing the same
+bufferless-commit-plus-frame-request shape the never-attach-before-
+first-configure path already relies on, so the loop keeps turning and
+the consumer gets another chance once its own render size catches up
+to what was already announced.
+---
+ include/aquamarine/backend/Wayland.hpp |  8 +++
+ src/backend/Wayland.cpp                | 91 ++++++++++++++++++--------
+ 2 files changed, 72 insertions(+), 27 deletions(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index 2b30efe..59ba970 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -128,6 +128,14 @@ namespace Aquamarine {
+             bool                      configured = false;
+             bool                      sizeDirty  = false;
+             Hyprutils::Math::Vector2D configuredSize;
++            // PROTOCOL: a maximized or fullscreen xdg_toplevel imposes a MANDATORY size —
++            // committing a buffer of any other size is a fatal protocol error 4 on WSLg.
++            // Set from the states array in the toplevel configure handler, cleared once
++            // neither state is active. See commit(), which withholds a mismatched buffer.
++            std::optional<Hyprutils::Math::Vector2D> mandatorySize;
++            // Rate-limits the withheld-buffer warning in commit() to once per mismatch
++            // streak, the same way the shm copy-failure warnings do.
++            bool                                      warnedMandatorySize = false;
+         } waylandState;
+ 
+         // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 802bc2c..0847d65 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -708,6 +708,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+     waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
+         backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
+ 
++        // PROTOCOL: maximized/fullscreen carry a MANDATORY size — the compositor raises a
++        // fatal protocol error 4 if we commit a buffer of any other size while one of these
++        // is active. states is a wl_array of uint32_t xdg_toplevel_state values; walked by
++        // hand (not wl_array_for_each) to match how setMainDevice above reads a wl_array.
++        bool mandatory = false;
++        if (arr) {
++            for (size_t off = 0; off + sizeof(uint32_t) <= arr->size; off += sizeof(uint32_t)) {
++                uint32_t state;
++                memcpy(&state, (const char*)arr->data + off, sizeof(state));
++                if (state == XDG_TOPLEVEL_STATE_MAXIMIZED || state == XDG_TOPLEVEL_STATE_FULLSCREEN) {
++                    mandatory = true;
++                    break;
++                }
++            }
++        }
++
+         // PROTOCOL: 0x0 means "you choose" — fall back to modes[0], never a hardcoded size.
+         if (w == 0 || h == 0) {
+             ensureDefaultMode();
+@@ -717,6 +733,7 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+         }
+ 
+         waylandState.configuredSize = {w, h};
++        waylandState.mandatorySize  = mandatory ? std::optional<Vector2D>{Vector2D{(double)w, (double)h}} : std::nullopt;
+ 
+         // The preferred mode has to track the host, not the other way round: a consumer
+         // whose monitor rule pins an exact size (rather than "preferred") searches modes for
+@@ -867,37 +884,57 @@ bool Aquamarine::CWaylandOutput::commit() {
+         return true;
+     }
+ 
+-    if (backend->shmMode) {
+-        // No dmabuf to hand over: copy the rendered pixels into a wl_shm buffer instead.
+-        // presentSHM does its own attach + damage, since only it knows what it copied.
+-        //
+-        // A frame it could not copy must NOT abort this function. Everything below —
+-        // the wl_surface.frame request and the commit that arms it — is what keeps the
+-        // host answering wl_callback.done, and the frame loop turns on nothing else.
+-        // Returning false here instead strands the output for good: the consumer rolls
+-        // the pending state back and re-damages everything, after which its own damage
+-        // tracking sees no change against that full region and never schedules another
+-        // frame. So a skipped frame commits without a buffer and the surface keeps
+-        // showing what it already has — one dropped frame against a dead output.
+-        const auto PRESENTED = presentSHM(state->internalState.buffer, pixelSize, format);
+-
+-        if (PRESENTED == eSHMPresent::SHM_PRESENT_FATAL)
+-            return false;
+-    } else {
+-        auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
+-
+-        if (!wlBuffer) {
+-            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
+-            return false;
++    // PROTOCOL: a maximized/fullscreen xdg_toplevel imposes a MANDATORY size — attaching a
++    // buffer of any other size is a fatal protocol error 4 on WSLg. Withhold this commit's
++    // buffer when it doesn't match: everything below the branch below — the wl_surface.frame
++    // request and the bufferless wl_surface.commit that arms it — still runs regardless, so
++    // the frame loop keeps turning and the consumer gets another chance once its own render
++    // size catches up to what announceConfiguredSize() already told it via events.state. The
++    // reuse of that bufferless-commit shape is deliberate: this is the same mechanism the
++    // never-attach-before-first-configure path uses (see the xdg_surface.configure handler),
++    // just triggered by a size mismatch instead of a missing ack.
++    if (waylandState.mandatorySize && *waylandState.mandatorySize != pixelSize) {
++        if (!waylandState.warnedMandatorySize) {
++            backend->backend->log(
++                AQ_LOG_WARNING,
++                std::format("Output {}: withholding a buffer of {} against a mandatory size of {}, waiting for a matching commit", name, pixelSize, *waylandState.mandatorySize));
++            waylandState.warnedMandatorySize = true;
+         }
++    } else {
++        waylandState.warnedMandatorySize = false;
++
++        if (backend->shmMode) {
++            // No dmabuf to hand over: copy the rendered pixels into a wl_shm buffer instead.
++            // presentSHM does its own attach + damage, since only it knows what it copied.
++            //
++            // A frame it could not copy must NOT abort this function. Everything below —
++            // the wl_surface.frame request and the commit that arms it — is what keeps the
++            // host answering wl_callback.done, and the frame loop turns on nothing else.
++            // Returning false here instead strands the output for good: the consumer rolls
++            // the pending state back and re-damages everything, after which its own damage
++            // tracking sees no change against that full region and never schedules another
++            // frame. So a skipped frame commits without a buffer and the surface keeps
++            // showing what it already has — one dropped frame against a dead output.
++            const auto PRESENTED = presentSHM(state->internalState.buffer, pixelSize, format);
++
++            if (PRESENTED == eSHMPresent::SHM_PRESENT_FATAL)
++                return false;
++        } else {
++            auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
++
++            if (!wlBuffer) {
++                backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
++                return false;
++            }
+ 
+-        if (wlBuffer->pendingRelease)
+-            backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: pending state has a non-released buffer??", name));
++            if (wlBuffer->pendingRelease)
++                backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: pending state has a non-released buffer??", name));
+ 
+-        wlBuffer->pendingRelease = true;
++            wlBuffer->pendingRelease = true;
+ 
+-        waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
+-        waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++            waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
++            waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++        }
+     }
+ 
+     // Register the next wl_surface.frame callback as part of this commit's pending state,

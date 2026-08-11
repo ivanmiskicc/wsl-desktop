@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 09:08:20 +0200
-Subject: [PATCH 03/10] backend/wayland: collect dmabuf formats without
+Subject: [PATCH 03/13] backend/wayland: collect dmabuf formats without
  feedback below v4
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

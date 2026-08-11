@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 12:15:53 +0200
+Subject: [PATCH 13/13] backend/wayland: guard create_immed against a v1-only
+ dmabuf host
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zwp_linux_buffer_params_v1.create_immed is a v2+ request, but both
+call sites (the hardware cursor path and CWaylandBuffer) send it
+unconditionally. After A2's registry-version clamp, a v1-only dmabuf
+host binds at v1, survives A3's format collection, and then dies with
+a fatal invalid_method on the first buffer submission — same bug class
+A3 fixed, one protocol version lower.
+
+No known WSLg build advertises v1 (near-hypothetical exposure), so
+this refuses cleanly with a log rather than adding an async
+create()+created/failed fallback: that would turn a synchronous,
+single-function buffer construction into a multi-step state machine
+across two call sites for a host nobody has observed. Both sites
+already have a well-exercised null/good()-false failure path (no
+dmabuf global, failed params query) that a refusal here reuses as-is —
+software cursor fallback for the cursor path, rejected commit for the
+render buffer path.
+---
+ src/backend/Wayland.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 0847d65..7c8602d 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -1354,6 +1354,21 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+ 
+         auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
++        // PROTOCOL: zwp_linux_buffer_params_v1.create_immed is a v2+ request. A v1-only host
++        // survives A2's registry-version clamp and A3's format collection and then dies with
++        // a fatal invalid_method on this very call. Near-hypothetical (no known WSLg build
++        // advertises v1), so a clean refusal beats the complexity of a create()+created/
++        // failed async fallback: cursorWlBuffer stays null, and the check right below this
++        // branch already treats that as "no hardware cursor for this buffer" and falls back
++        // to software compositing, exactly like the shmMode-with-no-dmabuf case above it.
++        if (params->version() < 2) {
++            backend->backend->log(AQ_LOG_ERROR,
++                                  std::format("Output {}: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing a hardware cursor", name, params->version()));
++            params->sendDestroy();
++            cursorState.cursorBuffer.reset();
++            return false;
++        }
++
+         for (int i = 0; i < attrs.planes; ++i) {
+             params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
+         }
+@@ -1426,6 +1441,17 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
+         return;
+     }
+ 
++    // PROTOCOL: zwp_linux_buffer_params_v1.create_immed is a v2+ request; a v1-only host
++    // would otherwise die with a fatal invalid_method here. See the matching guard in
++    // setCursor() for why a clean refusal beats an async create()+created/failed fallback.
++    // waylandState.buffer stays null, which good() below already treats as "this buffer
++    // didn't come together" — the same outcome the two checks above it produce.
++    if (params->version() < 2) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("WaylandBuffer: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing", params->version()));
++        params->sendDestroy();
++        return;
++    }
++
+     auto attrs = buffer->dmabuf();
+ 
+     for (int i = 0; i < attrs.planes; ++i) {
