@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 08:43:58 +0200
+Subject: [PATCH 1/2] backend: fall back to AQ_DRM_DEVICES when no
+ implementation offers a DRM fd
+
+CBackend::start() only ever creates the primary GBM allocator from a DRM
+fd offered by one of the running backend implementations. On a host
+whose Wayland compositor doesn't advertise dmabuf (as under WSLg's
+weston, which offers wl_shm only), the Wayland backend can't learn a
+device and nothing offers an fd, so start() dies with "no allocator
+available" before any output can be created.
+
+When no implementation offers a fd, open the device(s) named in
+AQ_DRM_DEVICES directly and use the first one that opens, reusing the
+same colon-separated parsing the DRM backend already uses for the same
+variable.
+---
+ src/backend/Backend.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+index dbd7147..02f96af 100644
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -5,6 +5,7 @@
+ #include <aquamarine/backend/Null.hpp>
+ #include <aquamarine/allocator/GBM.hpp>
+ #include <hyprutils/os/FileDescriptor.hpp>
++#include <hyprutils/string/VarList.hpp>
+ #include <ranges>
+ #include <sys/timerfd.h>
+ #include <ctime>
+@@ -173,6 +174,26 @@ bool Aquamarine::CBackend::start() {
+         }
+     }
+ 
++    // No implementation offered a DRM fd, e.g. a Wayland backend whose host doesn't
++    // advertise dmabuf. Fall back to opening a device named explicitly via
++    // AQ_DRM_DEVICES so we can still stand up a GBM allocator.
++    if (!primaryAllocator) {
++        if (auto explicitGpus = getenv("AQ_DRM_DEVICES")) {
++            Hyprutils::String::CVarList explicitDevices(explicitGpus, 0, ':', true);
++            for (auto const& d : explicitDevices) {
++                int fd = open(d.c_str(), O_RDWR | O_CLOEXEC);
++                if (fd < 0) {
++                    log(AQ_LOG_ERROR, std::format("Failed to open explicit DRM device {} for allocator fallback: {}", d, strerror(errno)));
++                    continue;
++                }
++
++                log(AQ_LOG_DEBUG, std::format("Opened explicit DRM device {} for allocator fallback", d));
++                primaryAllocator = CGBMAllocator::create(fd, self);
++                break;
++            }
++        }
++    }
++
+     if (!primaryAllocator && (implementations.empty() || implementations.at(0)->type() != AQ_BACKEND_NULL)) {
+         log(AQ_LOG_CRITICAL, "Cannot open backend: no allocator available");
+         return false;
