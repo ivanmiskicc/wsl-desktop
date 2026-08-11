@@ -16,7 +16,9 @@
 // otherwise unmodified from stock evdev/pc/us.
 //
 // Validate: xkbcomp -w0 integration/keymap/wsl-keymap.xkb /tmp/out.xkm
-// (no live X/Wayland display needed for this check — see task-14-report.md).
+// (no live X/Wayland display needed for this check). `xkbcomp -w0 -xkb ...`
+// prints the fully expanded keymap, which is how you check that an override
+// below actually beat the include it is overriding.
 
 xkb_keymap {
     xkb_keycodes  { include "evdev+aliases(qwerty)" };
@@ -35,6 +37,17 @@ xkb_keymap {
         // side effect surviving future include changes.)
         key <FK24> { [ Super_L ] };
         modifier_map Mod4 { <FK24> };
+
+        // F13 and F14 are the other two keys super-router.ps1 synthesises
+        // (Alt+Tab -> Alt+F13, Alt+F4 -> Alt+F14, which hyprland-wsl.conf
+        // binds to cyclenext/killactive). Unlike FK24 these DO carry symbols
+        // in inet(evdev) — but the wrong ones: it resolves <FK13> to
+        // XF86Tools and <FK14> to XF86Launch5, multimedia keysyms no
+        // `bind = ALT, F13` will ever match, so without these two lines both
+        // binds are silently dead. Overriding after the include is what puts
+        // the plain F13/F14 keysyms back.
+        key <FK13> { [ F13 ] };
+        key <FK14> { [ F14 ] };
     };
     xkb_geometry  { include "pc(pc105)" };
 };
