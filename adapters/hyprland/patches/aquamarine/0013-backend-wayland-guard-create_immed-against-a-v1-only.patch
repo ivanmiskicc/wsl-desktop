@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 12:15:53 +0200
+Date: Tue, 11 Aug 2026 12:47:46 +0200
 Subject: [PATCH 13/13] backend/wayland: guard create_immed against a v1-only
  dmabuf host
 MIME-Version: 1.0
@@ -14,24 +14,58 @@ host binds at v1, survives A3's format collection, and then dies with
 a fatal invalid_method on the first buffer submission — same bug class
 A3 fixed, one protocol version lower.
 
-No known WSLg build advertises v1 (near-hypothetical exposure), so
-this refuses cleanly with a log rather than adding an async
-create()+created/failed fallback: that would turn a synchronous,
-single-function buffer construction into a multi-step state machine
-across two call sites for a host nobody has observed. Both sites
-already have a well-exercised null/good()-false failure path (no
-dmabuf global, failed params query) that a refusal here reuses as-is —
-software cursor fallback for the cursor path, rejected commit for the
-render buffer path.
+The primary fix is in initDmabuf(): a bound version below 2 now fails
+init outright, which the existing caller already turns into
+dmabufFailed = true and therefore shmMode = true. A per-call-site
+refusal alone is not enough — for the cursor path a false return
+degrades cleanly to a software cursor, but for the render buffer path
+(CWaylandBuffer, reached from commit()'s non-shm branch) a null
+buffer makes commit() return false ABOVE the frame-request/
+wl_surface.commit at the bottom of the function. That skips the
+wl_surface.frame request entirely, so the host never answers
+wl_callback.done, onFrameDone() never fires, and the render loop is
+permanently dead for the rest of the connection — not the graceful,
+well-exercised failure this series intends. Folding the version check
+into shmMode routes a v1 host through A5's wl_shm path instead, which
+already knows how to degrade a single bad frame without stalling the
+loop.
+
+The two call-site guards stay as belt-and-braces (normally
+unreachable once initDmabuf() refuses v1 outright), refusing cleanly
+with a log rather than adding an async create()+created/failed
+fallback for a host nobody has observed advertising dmabuf v1.
 ---
- src/backend/Wayland.cpp | 26 ++++++++++++++++++++++++++
- 1 file changed, 26 insertions(+)
+ src/backend/Wayland.cpp | 48 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
 
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 0847d65..7c8602d 100644
+index e612e49..7008548 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -1354,6 +1354,21 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -454,6 +454,22 @@ int Aquamarine::CWaylandBackend::openExplicitDRMDevice() {
+ bool Aquamarine::CWaylandBackend::initDmabuf() {
+     const int BOUND_VERSION = waylandState.dmabuf->version();
+ 
++    // create_immed (the only buffer-creation request this backend implements — see the
++    // version guards at both CCZwpLinuxBufferParamsV1::sendCreateImmed call sites) is a v2+
++    // request. Refusing here, rather than only at those call sites, is what actually matters:
++    // a per-call-site refusal alone leaves shmMode false, so every real commit still tries
++    // the dead dmabuf path first, gets rejected, and commit() returns before ever reaching
++    // the frame request at the bottom — the render loop never gets a wl_callback.done to
++    // restart it and stays dead for the rest of the connection. Failing init instead routes
++    // through the exact same "no usable dmabuf" path a host with none at all already takes:
++    // the caller sets dmabufFailed, shmMode picks it up below, and A5's wl_shm path — which
++    // already knows how to degrade a single bad frame without stalling the loop — engages
++    // from the very first commit instead of the very first crash.
++    if (BOUND_VERSION < 2) {
++        backend->log(AQ_LOG_ERROR, std::format("zwp_linux_dmabuf_v1: bound at version {}, which has no create_immed — treating as unusable", BOUND_VERSION));
++        return false;
++    }
++
+     if (BOUND_VERSION < 4) {
+         // No feedback protocol below v4: get_default_feedback is a v4 request, calling it
+         // here would be a protocol error. Formats (and, since v3, their modifiers) are
+@@ -1402,6 +1418,24 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
  
          auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
  
@@ -42,6 +76,9 @@ index 0847d65..7c8602d 100644
 +        // failed async fallback: cursorWlBuffer stays null, and the check right below this
 +        // branch already treats that as "no hardware cursor for this buffer" and falls back
 +        // to software compositing, exactly like the shmMode-with-no-dmabuf case above it.
++        // Belt-and-braces: initDmabuf() already refuses a v1 binding outright (routing the
++        // whole backend into shmMode), so this is normally unreachable — kept in case that
++        // ever changes.
 +        if (params->version() < 2) {
 +            backend->backend->log(AQ_LOG_ERROR,
 +                                  std::format("Output {}: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing a hardware cursor", name, params->version()));
@@ -53,7 +90,7 @@ index 0847d65..7c8602d 100644
          for (int i = 0; i < attrs.planes; ++i) {
              params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
          }
-@@ -1426,6 +1441,17 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
+@@ -1474,6 +1508,20 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
          return;
      }
  
@@ -61,7 +98,10 @@ index 0847d65..7c8602d 100644
 +    // would otherwise die with a fatal invalid_method here. See the matching guard in
 +    // setCursor() for why a clean refusal beats an async create()+created/failed fallback.
 +    // waylandState.buffer stays null, which good() below already treats as "this buffer
-+    // didn't come together" — the same outcome the two checks above it produce.
++    // didn't come together" — the same outcome the two checks above it produce. Belt-and-
++    // braces: initDmabuf() already refuses a v1 binding outright (routing the whole backend
++    // into shmMode, which is what actually keeps the frame loop alive for a v1 host — see
++    // its comment), so this is normally unreachable.
 +    if (params->version() < 2) {
 +        backend->backend->log(AQ_LOG_ERROR, std::format("WaylandBuffer: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing", params->version()));
 +        params->sendDestroy();

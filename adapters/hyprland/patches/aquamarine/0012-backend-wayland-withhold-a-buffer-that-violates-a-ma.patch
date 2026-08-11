@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 12:15:03 +0200
+Date: Tue, 11 Aug 2026 12:46:39 +0200
 Subject: [PATCH 12/13] backend/wayland: withhold a buffer that violates a
  mandatory size
 MIME-Version: 1.0
@@ -17,16 +17,44 @@ bufferless-commit-plus-frame-request shape the never-attach-before-
 first-configure path already relies on, so the loop keeps turning and
 the consumer gets another chance once its own render size catches up
 to what was already announced.
+
+The withhold gate also covers !waylandState.configured directly,
+alongside the mandatory-size mismatch, rather than relying on the
+consumer only ever calling commit() after events.state. Hyprland's
+own applyMonitorRule() has a rescue path (an exact-resolution monitor
+rule tried as a custom mode) that reaches commit() with a real buffer
+without ever waiting on events.state, because CWaylandOutput::test()
+unconditionally returns true — verified against a live host, this
+reproduces the exact never-attach-before-configure violation the
+modes[0] constructor-timing fix (previous commit) closed through a
+different door. Enforcing it here, at the one place a buffer actually
+reaches wl_surface.attach, doesn't depend on which path the consumer
+took to get there.
+
+The mismatch check compares the actual buffer being submitted
+(state->internalState.buffer->size), not the negotiated mode
+(pixelSize): the two can disagree for a frame or two mid-resize, and
+it's the buffer that becomes the wl_buffer.attach argument the host
+validates.
+
+A consumer whose own rule engine keeps re-asserting a size that
+disagrees with the host's mandatory one (e.g. a pinned exact-
+resolution config rule reapplied after adapting to the host) can
+withhold forever: nothing about a withheld commit prompts a fresh
+configure to break the tie. Bound the streak — after 30 consecutive
+mismatches (roughly half a second at a typical 60fps commit cadence)
+re-emit events.state to force the consumer back toward the host's
+size.
 ---
- include/aquamarine/backend/Wayland.hpp |  8 +++
- src/backend/Wayland.cpp                | 91 ++++++++++++++++++--------
- 2 files changed, 72 insertions(+), 27 deletions(-)
+ include/aquamarine/backend/Wayland.hpp |  17 +++
+ src/backend/Wayland.cpp                | 137 ++++++++++++++++++++-----
+ 2 files changed, 128 insertions(+), 26 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 2b30efe..59ba970 100644
+index 2b30efe..1c26c6a 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
-@@ -128,6 +128,14 @@ namespace Aquamarine {
+@@ -128,6 +128,23 @@ namespace Aquamarine {
              bool                      configured = false;
              bool                      sizeDirty  = false;
              Hyprutils::Math::Vector2D configuredSize;
@@ -38,11 +66,20 @@ index 2b30efe..59ba970 100644
 +            // Rate-limits the withheld-buffer warning in commit() to once per mismatch
 +            // streak, the same way the shm copy-failure warnings do.
 +            bool                                      warnedMandatorySize = false;
++            // Same, for the "no configure yet" withhold reason — kept separate from the one
++            // above so the one-shot log names the right reason instead of whichever fired
++            // first.
++            bool                                      warnedNotConfigured = false;
++            // Consecutive commit()s withheld for a mandatory-size mismatch. See commit(): a
++            // consumer whose own rule engine keeps re-asserting a size that disagrees with
++            // the host's MANDATORY one has to be re-nudged periodically, or nothing ever
++            // forces a resolution.
++            uint32_t                                  mandatoryWithholdStreak = 0;
          } waylandState;
  
          // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 802bc2c..0847d65 100644
+index 802bc2c..e612e49 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -708,6 +708,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
@@ -68,15 +105,18 @@ index 802bc2c..0847d65 100644
          // PROTOCOL: 0x0 means "you choose" — fall back to modes[0], never a hardcoded size.
          if (w == 0 || h == 0) {
              ensureDefaultMode();
-@@ -717,6 +733,7 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -717,6 +733,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
          }
  
          waylandState.configuredSize = {w, h};
 +        waylandState.mandatorySize  = mandatory ? std::optional<Vector2D>{Vector2D{(double)w, (double)h}} : std::nullopt;
++        // A fresh configure is a fresh negotiation — any withhold streak counted against
++        // whatever was mandatory before (if anything) no longer means anything.
++        waylandState.mandatoryWithholdStreak = 0;
  
          // The preferred mode has to track the host, not the other way round: a consumer
          // whose monitor rule pins an exact size (rather than "preferred") searches modes for
-@@ -867,37 +884,57 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -867,37 +887,102 @@ bool Aquamarine::CWaylandOutput::commit() {
          return true;
      }
  
@@ -98,28 +138,72 @@ index 802bc2c..0847d65 100644
 -            return false;
 -    } else {
 -        auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
--
++    // PROTOCOL: never attach a buffer before the first xdg_surface.configure has been acked
++    // (WSLg kills the connection with "xdg_surface has never been configured" otherwise), and
++    // never attach one that violates an active MANDATORY size (maximized/fullscreen — fatal
++    // protocol error 4). Both are enforced here, at the one place a buffer actually reaches
++    // wl_surface.attach — NOT left as an implicit contract the consumer has to honor by only
++    // ever calling commit() after events.state. Hyprland's own applyMonitorRule() has a "try
++    // the requested resolution as a custom mode anyway" rescue that reaches commit() with a
++    // real buffer through a path that never waits for events.state at all (CWaylandOutput::
++    // test() always returns true), which reintroduces the never-attach-before-configure
++    // violation this whole patch exists to prevent, just through a different door than the
++    // one the constructor-timing fix in modes[0] closed. Verified against a live host as part
++    // of the A6 review-round-1 report.
++    //
++    // The mandatory-size half compares the actual BUFFER being submitted, not the negotiated
++    // mode (pixelSize): the two can disagree for a frame or two whenever a resize is in
++    // flight — the mode already reconfigured the swapchain, but the buffer submitted THIS
++    // commit is still from the previous generation — and it's the buffer that becomes the
++    // wl_buffer.attach argument the host actually validates against its mandatory size.
++    const bool NOT_CONFIGURED = !waylandState.configured;
++    const bool SIZE_MISMATCH  = waylandState.mandatorySize && *waylandState.mandatorySize != state->internalState.buffer->size;
++
++    if (NOT_CONFIGURED || SIZE_MISMATCH) {
++        // Everything below this whole if/else — the wl_surface.frame request and the
++        // bufferless wl_surface.commit that arms it — still runs regardless of which branch
++        // is taken, so the frame loop keeps turning and the consumer gets another chance
++        // once it catches up (to a real configure, or to the mandatory size). Reuses the
++        // same bufferless-commit shape the never-attach-before-first-configure path already
++        // relies on; see the xdg_surface.configure handler.
++        if (NOT_CONFIGURED) {
++            if (!waylandState.warnedNotConfigured) {
++                backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer before the first xdg_surface.configure, waiting for the host", name));
++                waylandState.warnedNotConfigured = true;
++            }
++        } else {
++            if (!waylandState.warnedMandatorySize) {
++                backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer of {} against a mandatory size of {}, waiting for a matching commit", name,
++                                                                   state->internalState.buffer->size, *waylandState.mandatorySize));
++                waylandState.warnedMandatorySize = true;
++            }
+ 
 -        if (!wlBuffer) {
 -            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
 -            return false;
-+    // PROTOCOL: a maximized/fullscreen xdg_toplevel imposes a MANDATORY size — attaching a
-+    // buffer of any other size is a fatal protocol error 4 on WSLg. Withhold this commit's
-+    // buffer when it doesn't match: everything below the branch below — the wl_surface.frame
-+    // request and the bufferless wl_surface.commit that arms it — still runs regardless, so
-+    // the frame loop keeps turning and the consumer gets another chance once its own render
-+    // size catches up to what announceConfiguredSize() already told it via events.state. The
-+    // reuse of that bufferless-commit shape is deliberate: this is the same mechanism the
-+    // never-attach-before-first-configure path uses (see the xdg_surface.configure handler),
-+    // just triggered by a size mismatch instead of a missing ack.
-+    if (waylandState.mandatorySize && *waylandState.mandatorySize != pixelSize) {
-+        if (!waylandState.warnedMandatorySize) {
-+            backend->backend->log(
-+                AQ_LOG_WARNING,
-+                std::format("Output {}: withholding a buffer of {} against a mandatory size of {}, waiting for a matching commit", name, pixelSize, *waylandState.mandatorySize));
-+            waylandState.warnedMandatorySize = true;
++            // A consumer whose own rule engine keeps re-asserting a size that disagrees
++            // with the host's MANDATORY one (e.g. a pinned exact-resolution monitor rule
++            // reapplied by Hyprland's ensureMonitorStatus() after the state listener had
++            // already adapted to the host) can fight this forever: every commit mismatches,
++            // so every commit is withheld, and a withheld commit changes nothing the host
++            // would react to with a fresh configure — nothing ever forces a resolution.
++            // Re-announcing periodically breaks the tie by re-emitting events.state at the
++            // host's actual size, giving a consumer that drifted away another nudge toward
++            // it without waiting on a configure that isn't coming. 30 is about half a
++            // second at a typical 60fps commit cadence: fast enough that a stuck window
++            // visibly recovers, slow enough not to fight a consumer that just needs its
++            // ordinary 1-2 frame resize lag to catch up on its own.
++            static constexpr uint32_t MANDATORY_WITHHOLD_RENUDGE_FRAMES = 30;
++
++            if (++waylandState.mandatoryWithholdStreak >= MANDATORY_WITHHOLD_RENUDGE_FRAMES) {
++                waylandState.mandatoryWithholdStreak = 0;
++                announceConfiguredSize();
++            }
          }
 +    } else {
-+        waylandState.warnedMandatorySize = false;
++        waylandState.warnedNotConfigured     = false;
++        waylandState.warnedMandatorySize     = false;
++        waylandState.mandatoryWithholdStreak = 0;
 +
 +        if (backend->shmMode) {
 +            // No dmabuf to hand over: copy the rendered pixels into a wl_shm buffer instead.
