@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# xdg-open — PATH-front shim, docs/traps.md #8.
+#
+# Stock WSL's xdg-open (xdg-utils) detects it's running under WSL and, once
+# it decides DE=wsl, shells out through whatever Windows interop binary it
+# can find on PATH (cmd.exe / powershell.exe / wslview.exe, all reachable
+# under /mnt/c/... once WSL's [interop] appendWindowsPath default puts
+# Windows' own PATH on the end of this session's PATH) to open the URL in
+# the WINDOWS browser — even once a real Linux Wayland/X11 display (WSLg's
+# own, or this project's Hyprland session) is up and could show a Linux one
+# instead.
+#
+# Fix: install this shim EARLIER on PATH than the real xdg-open (see
+# README.md) so it runs first. If a Linux display actually exists, it
+# strips every /mnt/* entry out of PATH before handing off to the real
+# xdg-open — with cmd.exe/powershell.exe/wslview.exe no longer reachable,
+# that script's own WSL-detection fails closed and it falls through to its
+# ordinary freedesktop-style resolution (xdg-mime / $BROWSER / an
+# x-www-browser alternative), which opens a Linux browser. With NO Linux
+# display (a bare shell — SSH'd in without WSLg, or any context where
+# WAYLAND_DISPLAY/DISPLAY were never exported), PATH is left untouched and
+# the real xdg-open's normal WSL/Windows-open behavior is preserved
+# unchanged — that's still the only sensible thing to do there.
+#
+# This script only ever RE-ORDERS/FILTERS PATH and re-execs the next
+# xdg-open found on it; it never reimplements URL-opening logic itself.
+
+usage() {
+  echo "Usage: $(basename -- "$0") <url-or-file> [...]" >&2
+  exit 1
+}
+
+[[ $# -ge 1 ]] || usage
+
+self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+linux_display=0
+if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
+  linux_display=1
+fi
+
+# Rebuild PATH: always drop our own directory (so the lookup below finds
+# the NEXT xdg-open, never re-invokes this shim) and, only when a Linux
+# display exists, also drop every /mnt/* entry (trap 8's actual fix).
+filtered_path=""
+IFS=':' read -ra path_entries <<<"${PATH}"
+for entry in "${path_entries[@]}"; do
+  [[ -z "${entry}" ]] && continue
+  [[ "${entry}" == "${self_dir}" ]] && continue
+  if [[ "${linux_display}" -eq 1 && "${entry}" == /mnt/* ]]; then
+    continue
+  fi
+  filtered_path="${filtered_path:+${filtered_path}:}${entry}"
+done
+
+real_xdg_open="$(PATH="${filtered_path}" command -v xdg-open || true)"
+if [[ -z "${real_xdg_open}" ]]; then
+  echo "xdg-open-shim: no other xdg-open found on PATH (after removing ${self_dir}$([[ "${linux_display}" -eq 1 ]] && echo " and /mnt/*"))." >&2
+  exit 127
+fi
+
+export PATH="${filtered_path}"
+exec "${real_xdg_open}" "$@"
