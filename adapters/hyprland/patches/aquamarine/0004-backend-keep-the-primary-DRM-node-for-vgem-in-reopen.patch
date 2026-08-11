@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 09:08:32 +0200
+Subject: [PATCH 4/4] backend: keep the primary DRM node for vgem in
+ reopenDRMNode
+
+reopenDRMNode() prefers the render node (drmGetRenderDeviceNameFromFd)
+whenever the caller allows it, which is correct on real GPUs. vgem
+(the virtual GEM driver used for headless/virtual-GPU setups without
+real hardware) also exposes a render node, but that render node
+rejects CREATE_DUMB, which allocation paths that end up using this
+fd rely on being able to do; preferring it there is fatal rather than
+merely suboptimal.
+
+Sniff the driver name with drmGetVersion() before deciding whether to
+prefer the render node; if it's "vgem", keep the primary node
+instead. Not runtime-tested this session: vgem needs a root modprobe
+and this machine has no sudo access, so this is verified by code
+review against the vgem CREATE_DUMB behavior only, not exercised
+against an actual vgem device.
+---
+ src/backend/Backend.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+index 02f96af..0d7e482 100644
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -363,6 +363,20 @@ int Aquamarine::CBackend::reopenDRMNode(int drmFD, bool allowRenderNode) {
+         log(AQ_LOG_DEBUG, "reopenDRMNode: drmModeCreateLease failed, falling back to open");
+     }
+ 
++    // vgem (used for headless/virtual GPU setups without real hardware) exposes a render
++    // node, but that render node cannot CREATE_DUMB, which callers of the render node this
++    // function returns rely on being able to do. Sniff the driver name and keep the
++    // primary node for vgem instead of preferring the render node.
++    if (allowRenderNode) {
++        if (auto* version = drmGetVersion(drmFD)) {
++            if (version->name && strcmp(version->name, "vgem") == 0) {
++                log(AQ_LOG_DEBUG, "reopenDRMNode: vgem driver detected, keeping the primary node");
++                allowRenderNode = false;
++            }
++            drmFreeVersion(version);
++        }
++    }
++
+     char* name = nullptr;
+     if (allowRenderNode)
+         name = drmGetRenderDeviceNameFromFd(drmFD);

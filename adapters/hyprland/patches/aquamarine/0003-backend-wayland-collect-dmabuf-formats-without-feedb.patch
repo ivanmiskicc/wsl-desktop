@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 09:08:20 +0200
+Subject: [PATCH 3/4] backend/wayland: collect dmabuf formats without feedback
+ below v4
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+zwp_linux_dmabuf_v1's feedback objects (and the get_default_feedback
+request that creates them) only exist since v4. initDmabuf()
+unconditionally called sendGetDefaultFeedback() regardless of the
+version aquamarine actually bound at, so a host advertising the
+global at v1-v3 (now reachable since the previous commit clamps
+binds to the advertised version) would receive a wire protocol
+error: get_default_feedback simply doesn't exist below v4.
+
+Guard the feedback path by bound version. Below v4, register the
+discrete format (v1) and modifier (v3) event handlers directly on
+the zwp_linux_dmabuf_v1 object to populate the format table instead,
+then roundtrip. There is no feedback protocol to report a device in
+that case, so fall back to opening a device from AQ_DRM_DEVICES for
+the render node — the same fallback CBackend::start() already uses
+when no implementation offers a DRM fd. Apply the same fallback on
+the v4 path if the feedback roundtrip never names a node.
+---
+ include/aquamarine/backend/Wayland.hpp |  1 +
+ src/backend/Wayland.cpp                | 69 +++++++++++++++++++++++++-
+ 2 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index c9ed136..424bcc9 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -149,6 +149,7 @@ namespace Aquamarine {
+         void initSeat();
+         void initShell();
+         bool initDmabuf();
++        int  openExplicitDRMDevice();
+ 
+         //
+         Hyprutils::Memory::CWeakPointer<CBackend>                        backend;
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index e7f0c66..cd5013e 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -4,6 +4,7 @@
+ #include <xdg-shell.hpp>
+ #include "Shared.hpp"
+ #include "FormatUtils.hpp"
++#include <hyprutils/string/VarList.hpp>
+ #include <cstring>
+ #include <xf86drm.h>
+ #include <gbm.h>
+@@ -373,7 +374,72 @@ void Aquamarine::CWaylandBackend::initShell() {
+     waylandState.xdg->setPing([](CCXdgWmBase* r, uint32_t serial) { r->sendPong(serial); });
+ }
+ 
++// zwp_linux_dmabuf_v1's feedback objects (and thus get_default_feedback) only exist since
++// v4, so on a lower bind we have no protocol-native way to learn a render node from the
++// compositor. Used as the render node source for that case, and as a fallback if a v4
++// host's feedback roundtrips without ever naming one.
++int Aquamarine::CWaylandBackend::openExplicitDRMDevice() {
++    auto explicitGpus = getenv("AQ_DRM_DEVICES");
++    if (!explicitGpus) {
++        backend->log(AQ_LOG_WARNING, "zwp_linux_dmabuf_v1: no DRM node available and AQ_DRM_DEVICES unset");
++        return -1;
++    }
++
++    Hyprutils::String::CVarList explicitDevices(explicitGpus, 0, ':', true);
++    for (auto const& d : explicitDevices) {
++        int fd = open(d.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) {
++            backend->log(AQ_LOG_ERROR, std::format("zwp_linux_dmabuf_v1: failed to open explicit DRM device {}: {}", d, strerror(errno)));
++            continue;
++        }
++
++        backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: opened explicit DRM device {} with fd {}", d, fd));
++        return fd;
++    }
++
++    return -1;
++}
++
+ bool Aquamarine::CWaylandBackend::initDmabuf() {
++    const int BOUND_VERSION = waylandState.dmabuf->version();
++
++    if (BOUND_VERSION < 4) {
++        // No feedback protocol below v4: get_default_feedback is a v4 request, calling it
++        // here would be a protocol error. Formats (and, since v3, their modifiers) are
++        // instead advertised as events directly on this object.
++        backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: bound at version {}, collecting formats without feedback", BOUND_VERSION));
++
++        waylandState.dmabuf->setFormat([this](CCZwpLinuxDmabufV1* r, uint32_t format) {
++            // Deprecated since v3 in favor of modifier, but some compositors still send it
++            // for backwards compat. Only record it if we don't already have the format
++            // (possibly with real modifiers) from a modifier event.
++            auto it = std::ranges::find_if(dmabufFormats, [format](const auto& e) { return e.drmFormat == format; });
++            if (it == dmabufFormats.end())
++                dmabufFormats.emplace_back(SDRMFormat{.drmFormat = format, .modifiers = {DRM_FORMAT_MOD_INVALID}});
++        });
++
++        if (BOUND_VERSION >= 3) {
++            waylandState.dmabuf->setModifier([this](CCZwpLinuxDmabufV1* r, uint32_t format, uint32_t modHi, uint32_t modLo) {
++                const uint64_t MODIFIER = (((uint64_t)modHi) << 32) | modLo;
++
++                auto           it = std::ranges::find_if(dmabufFormats, [format](const auto& e) { return e.drmFormat == format; });
++                if (it == dmabufFormats.end()) {
++                    dmabufFormats.emplace_back(SDRMFormat{.drmFormat = format, .modifiers = {MODIFIER}});
++                    return;
++                }
++
++                if (std::ranges::find(it->modifiers, MODIFIER) == it->modifiers.end())
++                    it->modifiers.emplace_back(MODIFIER);
++            });
++        }
++
++        wl_display_roundtrip(waylandState.display);
++
++        drmState.fd = openExplicitDRMDevice();
++
++        return true;
++    }
++
+     waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(waylandState.dmabuf->sendGetDefaultFeedback());
+     if (!waylandState.dmabufFeedback) {
+         backend->log(AQ_LOG_ERROR, "initDmabuf: failed to get default feedback");
+@@ -469,7 +535,8 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
+         }
+ 
+         backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: opened node {} with fd {}", drmState.nodeName, drmState.fd));
+-    }
++    } else
++        drmState.fd = openExplicitDRMDevice();
+ 
+     return true;
+ }

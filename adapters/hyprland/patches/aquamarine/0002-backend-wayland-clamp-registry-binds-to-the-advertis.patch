@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 08:44:28 +0200
-Subject: [PATCH 2/2] backend/wayland: clamp registry binds to the advertised
+Subject: [PATCH 2/4] backend/wayland: clamp registry binds to the advertised
  global version
 
 Every wl_registry.bind() in the Wayland backend requests a hardcoded
