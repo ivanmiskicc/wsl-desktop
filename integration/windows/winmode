@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# winmode — thin wrapper around winmode.ps1 for Hyprland keybinds
+# (integration/config/hyprland-wsl.conf). Hyprland's `exec` dispatcher runs
+# the bound command through /bin/sh -c, so a bind is one plain command
+# line — this script is what keeps those lines a bare `winmode fullscreen`
+# instead of repeating the wslpath -w translation and the
+# `powershell.exe -File` invocation (the same pattern
+# integration/launcher/hyprland's invoke_powershell_ps1() already uses) at
+# every one of the three bind sites (Task 14 review suggestion).
+#
+# Usage: winmode <fullscreen|windowed|minimize>
+#
+# Installed next to winmode.ps1 in WSLDESK_HOME (default
+# ~/.local/share/wsl-desktop) — see docs/install-wsl.md. Resolves ITS OWN
+# directory rather than trusting a WSLDESK_HOME env var to still be set: a
+# Hyprland keybind's exec is not guaranteed to inherit whatever the
+# launcher exported (WSLDESK_HOME there is a plain shell variable, never
+# exported), so this only works reliably if it finds winmode.ps1 relative
+# to itself.
+
+log() { echo "[winmode] $*" >&2; }
+
+usage() {
+  echo "Usage: $(basename -- "$0") <fullscreen|windowed|minimize>" >&2
+  exit 1
+}
+
+[[ $# -eq 1 ]] || usage
+case "$1" in
+  fullscreen | windowed | minimize) ;;
+  *) usage ;;
+esac
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+WINMODE_PS1="${SCRIPT_DIR}/winmode.ps1"
+
+if ! command -v powershell.exe >/dev/null 2>&1; then
+  log "powershell.exe not found on PATH — this only works inside WSL with Windows interop enabled."
+  exit 1
+fi
+
+if [[ ! -f "${WINMODE_PS1}" ]]; then
+  log "${WINMODE_PS1} not found — see docs/install-wsl.md to install it."
+  exit 1
+fi
+
+# -File, never -Command: quoting breaks Add-Type silently with a false pass
+# (global-constraints.md; integration/launcher/hyprland does the same).
+win_path="${WINMODE_PS1}"
+if command -v wslpath >/dev/null 2>&1; then
+  win_path="$(wslpath -w -- "${WINMODE_PS1}")"
+fi
+
+exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${win_path}" "$1"
