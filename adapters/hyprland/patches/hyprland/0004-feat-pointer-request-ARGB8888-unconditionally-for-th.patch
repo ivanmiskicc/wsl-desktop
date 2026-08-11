@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 14:40:44 +0200
+Subject: [PATCH 4/4] feat(pointer): request ARGB8888 unconditionally for the
+ cursor swapchain
+
+Upstream only sets the cursor swapchain's format (DRM_FORMAT_ARGB8888)
+when cursor:use_cpu_buffer is active; otherwise it leaves it unset and
+lets the swapchain pick for itself. Fine on a real KMS cursor plane, but
+aquamarine's WSLg Wayland backend (adapters/hyprland/patches/aquamarine
+0015) needs alpha end to end for its cursor upload path -- an
+auto-picked format there most often means XRGB8888 (no alpha channel),
+which renders as a solid black square once composited. Request
+ARGB8888 unconditionally; this adapter's Hyprland patches ship only in
+the WSL build, where a real KMS cursor plane never applies.
+
+Also fixes a swapchain-recreation bug in the same lines, flagged in Task
+10's review as armed by this change: the recreate-condition compared the
+*intent* to use a CPU buffer (shouldUseCpuBuffer) against the *achieved*
+allocator type. On a backend that can't offer a DRM_DUMB allocator at all
+(no primary-node fd), that intent can never be satisfied, so the
+comparison was a permanent mismatch -- the cursor swapchain (allocator,
+buffers, everything) was rebuilt from scratch on every single
+renderHWCursorBuffer call instead of once. Introduced usingCpuBuffer,
+which reflects the allocator actually obtained, and compare against that
+instead; the mismatch now resolves after the first (re)build like it
+does everywhere else.
+---
+ src/pointer/PointerManager.cpp | 40 ++++++++++++++++++++++++++++------
+ 1 file changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/src/pointer/PointerManager.cpp b/src/pointer/PointerManager.cpp
+index e3e81afe..84affc3c 100644
+--- a/src/pointer/PointerManager.cpp
++++ b/src/pointer/PointerManager.cpp
+@@ -457,13 +457,34 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
+     } else
+         maxSize = cursorSize;
+ 
++    // Resolve whether cursor:use_cpu_buffer actually gets a DRM_DUMB allocator *before*
++    // comparing that against the current swapchain's allocator below: on a backend that
++    // can't offer a DRM_DUMB allocator at all (aquamarine's Wayland backend with no
++    // primary-node fd -- see aq-dumb-wayland), the loop below falls through and the
++    // allocator stays whatever preferredAllocator() already was (gbm). Comparing the raw
++    // shouldUseCpuBuffer *intent* against that *achieved* type, like upstream does, is a
++    // permanent mismatch in that case: every single call here would see "wanted cpu, got
++    // gbm" and rebuild the cursor swapchain -- allocator, buffers, everything -- from
++    // scratch. usingCpuBuffer instead reflects what we actually got, so the mismatch
++    // resolves after the first (re)build, the same as on a backend that always has a dumb
++    // allocator.
++    bool usingCpuBuffer = false;
++    if (shouldUseCpuBuffer) {
++        for (const auto& a : state->monitor->m_output->getBackend()->getAllocators()) {
++            if (a->type() == Aquamarine::AQ_ALLOCATOR_TYPE_DRM_DUMB) {
++                usingCpuBuffer = true;
++                break;
++            }
++        }
++    }
++
+     if (!state->monitor->m_cursorSwapchain || maxSize != state->monitor->m_cursorSwapchain->currentOptions().size ||
+-        shouldUseCpuBuffer != (state->monitor->m_cursorSwapchain->getAllocator()->type() != Aquamarine::AQ_ALLOCATOR_TYPE_GBM)) {
++        usingCpuBuffer != (state->monitor->m_cursorSwapchain->getAllocator()->type() != Aquamarine::AQ_ALLOCATOR_TYPE_GBM)) {
+ 
+-        if (!state->monitor->m_cursorSwapchain || shouldUseCpuBuffer != (state->monitor->m_cursorSwapchain->getAllocator()->type() != Aquamarine::AQ_ALLOCATOR_TYPE_GBM)) {
++        if (!state->monitor->m_cursorSwapchain || usingCpuBuffer != (state->monitor->m_cursorSwapchain->getAllocator()->type() != Aquamarine::AQ_ALLOCATOR_TYPE_GBM)) {
+ 
+             auto allocator = state->monitor->m_output->getBackend()->preferredAllocator();
+-            if (shouldUseCpuBuffer) {
++            if (usingCpuBuffer) {
+                 for (const auto& a : state->monitor->m_output->getBackend()->getAllocators()) {
+                     if (a->type() == Aquamarine::AQ_ALLOCATOR_TYPE_DRM_DUMB) {
+                         allocator = a;
+@@ -483,10 +504,15 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
+         options.scanout  = true;
+         options.cursor   = true;
+         options.multigpu = state->monitor->isMultiGPU();
+-        // We do not set the format (unless shm). If it's unset (DRM_FORMAT_INVALID) then the swapchain will pick for us,
+-        // but if it's set, we don't wanna change it.
+-        if (shouldUseCpuBuffer)
+-            options.format = DRM_FORMAT_ARGB8888;
++        // Always request ARGB8888. Upstream leaves this unset (DRM_FORMAT_INVALID) unless
++        // cursor:use_cpu_buffer, letting the swapchain pick for itself -- fine on a real KMS
++        // cursor plane, but aquamarine's WSLg backend (see 0015 in
++        // adapters/hyprland/patches/aquamarine) needs alpha end to end for its cursor
++        // upload path, and an auto-picked format most often means XRGB8888 there (no alpha
++        // channel at all -- a solid black square once composited, host cursor drawn
++        // instead). This adapter's Hyprland patches ship only in the WSL build, where a
++        // real KMS cursor plane is never in play.
++        options.format = DRM_FORMAT_ARGB8888;
+ 
+         if (!state->monitor->m_cursorSwapchain->reconfigure(options)) {
+             Log::logger->log(Log::TRACE, "Failed to reconfigure cursor swapchain");

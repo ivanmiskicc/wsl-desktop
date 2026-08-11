@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 14:39:34 +0200
+Subject: [PATCH 1/4] feat(render): add HYPRLAND_EGL_PREFER_GBM to force the
+ gbm EGL platform
+
+Mesa's d3d12 driver under WSLg advertises EXT_platform_device but hands
+back the vgem device, which d3d12 cannot bind through ("failed to create
+dri2 screen"). HYPRLAND_EGL_PREFER_GBM=1 skips the EXT_platform_device
+probe entirely and goes straight for KHR_platform_gbm, the only EGL
+platform that binds there. Default off: unset, CHyprOpenGLImpl's platform
+selection is byte-for-byte the upstream logic, just with an added
+unconditional DEBUG line naming whichever platform ends up chosen.
+---
+ src/render/OpenGL.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index baee1ad2..c8fdcb9c 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -329,8 +329,17 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() : m_drmFD(g_pCompositor->m_drmRenderNode.fd >
+ 
+     RASSERT(eglBindAPI(EGL_OPENGL_ES_API) != EGL_FALSE, "Couldn't bind to EGL's opengl ES API. This means your gpu driver f'd up. This is not a hyprland issue.");
+ 
++    // HYPRLAND_EGL_PREFER_GBM=1: skip EXT_platform_device (EGL_PLATFORM_DEVICE_EXT) even
++    // when the driver advertises it, and go straight for KHR_platform_gbm instead. Mesa's
++    // d3d12 driver (WSLg) answers eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, ...)
++    // with the vgem device, which it cannot actually bind through ("failed to create dri2
++    // screen") -- gbm is the only EGL platform that works there.
++    const bool preferGBM = Env::envEnabled("HYPRLAND_EGL_PREFER_GBM");
++    if (preferGBM)
++        Log::logger->log(Log::WARN, "HYPRLAND_EGL_PREFER_GBM set, forcing the gbm EGL platform");
++
+     bool success = false;
+-    if (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT) {
++    if (!preferGBM && (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT)) {
+         m_eglDevice = eglDeviceFromDRMFD(m_drmFD);
+ 
+         if (m_eglDevice != EGL_NO_DEVICE_EXT) {
+@@ -339,8 +348,12 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() : m_drmFD(g_pCompositor->m_drmRenderNode.fd >
+         }
+     }
+ 
++    if (success)
++        Log::logger->log(Log::DEBUG, "EGL: platform choice: device (EXT_platform_device)");
++
+     if (!success) {
+-        Log::logger->log(Log::WARN, "EGL: EXT_platform_device or EGL_EXT_device_query not supported, using gbm");
++        if (!preferGBM)
++            Log::logger->log(Log::WARN, "EGL: EXT_platform_device or EGL_EXT_device_query not supported, using gbm");
+         if (EGLEXTENSIONS.contains("KHR_platform_gbm")) {
+             success = true;
+             m_gbmFD = CFileDescriptor{openRenderNode(m_drmFD)};
+@@ -352,6 +365,7 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() : m_drmFD(g_pCompositor->m_drmRenderNode.fd >
+                 RASSERT(false, "Couldn't open a gbm device");
+ 
+             initEGL(true);
++            Log::logger->log(Log::DEBUG, "EGL: platform choice: gbm (KHR_platform_gbm)");
+         }
+     }
+ 

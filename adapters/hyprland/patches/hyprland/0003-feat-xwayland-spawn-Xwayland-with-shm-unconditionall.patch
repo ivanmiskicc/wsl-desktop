@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 14:40:11 +0200
+Subject: [PATCH 3/4] feat(xwayland): spawn Xwayland with -shm unconditionally
+
+aquamarine's WSLg Wayland backend advertises dmabuf whose main device is
+vgem (can't render). Xwayland's glamor initializes against it anyway, and
+its first real wl_surface.attach gets the connection killed by a
+libwayland demarshal error -- Xwayland dies silently, at startup or on
+the first mapped X11 window. Deadly follow-on: Hyprland keeps its copies
+of the :1 listening sockets, so every X11 connect() after that queues
+forever -- X apps hang windowless, xclip hangs.
+
+-shm keeps glamor off and routes Xwayland's buffers through shared
+memory, removing this whole failure class.
+
+Choice: unconditional, not gated behind an env. Considered
+HYPRLAND_XWAYLAND_SHM=1 (matching H1/H2's env-gated style) but rejected
+it -- there is no configuration of this adapter's WSL build where glamor
+could work (the vgem-backed dmabuf main device is a property of the
+adapter's aquamarine backend, not something a user toggles), and the
+launcher that ships these patches always wants -shm. An env only a
+launcher would ever set, unconditionally, buys nothing over just being
+unconditional, and per global-constraints.md's fixed diagnostic/production
+env list, no HYPRLAND_XWAYLAND_SHM name was ever reserved for one.
+---
+ src/xwayland/Server.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/xwayland/Server.cpp b/src/xwayland/Server.cpp
+index ad228408..0d250b73 100644
+--- a/src/xwayland/Server.cpp
++++ b/src/xwayland/Server.cpp
+@@ -307,7 +307,17 @@ void CXWaylandServer::runXWayland(CFileDescriptor& notifyFD) {
+         _exit(EXIT_FAILURE);
+     }
+ 
+-    auto cmd = std::format("exec Xwayland {} -rootless -core -listenfd {} -listenfd {} -displayfd {} -wm {}", m_displayName, m_xFDs[0].get(), m_xFDs[1].get(), notifyFD.get(),
++    // -shm: keep glamor off and force Xwayland's buffers through shared memory.
++    // Aquamarine's WSLg backend advertises dmabuf whose main device is vgem, which cannot
++    // render -- glamor initializes against it anyway, and Xwayland's first real
++    // wl_surface.attach gets the connection killed by a libwayland demarshal error
++    // ("invalid arguments for wl_surface#N.attach"). Xwayland then dies silently, at
++    // startup or on the first mapped X11 window, and Hyprland keeps its copies of the :1
++    // listening sockets afterward -- every subsequent X11 connect() queues forever, so X
++    // apps hang windowless and xclip hangs. Unconditional, not env-gated: these patches
++    // only ship in this adapter's WSL build, there is no configuration of it where glamor
++    // could ever work, and the launcher always wants this flag.
++    auto cmd = std::format("exec Xwayland {} -rootless -core -listenfd {} -listenfd {} -displayfd {} -wm {} -shm", m_displayName, m_xFDs[0].get(), m_xFDs[1].get(), notifyFD.get(),
+                            m_xwmFDs[1].get());
+ 
+     auto waylandSocket = std::format("{}", m_waylandFDs[1].get());

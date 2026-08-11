@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 14:39:53 +0200
+Subject: [PATCH 2/4] feat(render): add HYPRLAND_IMPLICIT_FINISH to fence d3d12
+ readback in endRender
+
+endRender's implicit-sync fallback takes a plain glFlush() for any
+non-nvidia, non-software renderer. Under WSLg, that renderer is Mesa
+d3d12 rendering into a buffer whose CPU-visible copy is read back through
+vgem for the shm/dmabuf hop to the host -- nothing fences that readback
+against the GPU work, so the copy can ship an unfinished frame (visible
+as stale content dragged during resizes). HYPRLAND_IMPLICIT_FINISH=1
+takes the same glFinish() branch already used for nvidia/software
+instead. Default off: unset, this is the identical upstream glFlush()
+path, byte for byte.
+---
+ src/render/GLRenderer.cpp | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/render/GLRenderer.cpp b/src/render/GLRenderer.cpp
+index 1dab5a0b..a93ce2ec 100644
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -2,6 +2,7 @@
+ #include "decorations/CHyprInnerGlowDecoration.hpp"
+ #include <aquamarine/output/Output.hpp>
+ #include "../config/ConfigValue.hpp"
++#include "../helpers/env/Env.hpp"
+ #include "../pointer/cursor/CursorManager.hpp"
+ #include "../pointer/PointerManager.hpp"
+ #include "../protocols/SessionLock.hpp"
+@@ -111,10 +112,19 @@ void CHyprGLRenderer::endRender(const std::function<void()>& renderingDoneCallba
+     if (!explicitSyncSupported()) {
+         Log::logger->log(Log::TRACE, "renderer: Explicit sync unsupported, falling back to implicit in endRender");
+ 
++        // HYPRLAND_IMPLICIT_FINISH=1: take the glFinish() branch below even on a renderer
++        // that would otherwise just glFlush(). Nothing fences d3d12's rendering against the
++        // vgem readback that ships the frame onward as an shm copy -- a bare glFlush() lets
++        // an unfinished frame ship, which shows up as stale/partial content dragged across
++        // the surface during resizes.
++        static const bool IMPLICITFINISH = Env::envEnabled("HYPRLAND_IMPLICIT_FINISH");
++
+         // nvidia doesn't have implicit sync, so we have to explicitly wait here, llvmpipe and other software renderer seems to bug out as well.
+-        if ((isNvidia() && *PNVIDIAANTIFLICKER) || isSoftware())
++        if ((isNvidia() && *PNVIDIAANTIFLICKER) || isSoftware() || IMPLICITFINISH) {
++            if (IMPLICITFINISH)
++                Log::logger->log(Log::DEBUG, "renderer: HYPRLAND_IMPLICIT_FINISH set, glFinish in endRender");
+             glFinish();
+-        else
++        } else
+             glFlush(); // mark an implicit sync point
+ 
+         m_usedAsyncBuffers.clear(); // release all buffer refs and hope implicit sync works
