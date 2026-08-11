@@ -110,6 +110,12 @@ ensure_certs() {
   fi
   [[ -f "${CERT_FILE}" && -f "${KEY_FILE}" ]] \
     || { err "cert generation did not produce ${CERT_FILE} / ${KEY_FILE}"; exit 1; }
+
+  # Neither generator above restricts permissions itself (winpr-makecert
+  # writes 644 under this umask; openssl's -keyout does the same) — the
+  # private key must not be world-readable regardless of which path made
+  # it, so this is a single post-check covering both.
+  chmod 600 -- "${KEY_FILE}"
 }
 
 # ---------------------------------------------------------------------------
