@@ -28,6 +28,17 @@ clears its own and adds this frame's damage to the others. By induction a
 slot is byte-identical to the frame it was painted with, which is what makes
 it correct to report only this frame's damage to the host.
 
+A skipped frame has to join that bookkeeping or the induction breaks. The
+damage is computed before anything can bail, and every path that gives up on
+the copy folds it into EVERY slot on the way out — including the slot it was
+about to write, which is the one difference from the success path. This
+matters because commit() runs state->onCommit() for every outcome short of a
+fatal one, and that clears the consumer's damage whether or not a copy
+happened: the moment presentSHM returns, nothing anywhere still knows those
+pixels changed. Leave them out and the region is copied into no slot at all,
+so two of the three can show stale content there until something happens to
+redamage exactly that area.
+
 A consumer that commits a buffer without setting the damage bit is treated
 as having changed everything, and a freshly built pool starts every slot
 fully stale, so the first frame into each is still a full copy.
@@ -36,9 +47,9 @@ damage_buffer is wl_surface v4. Older hosts get wl_surface.damage, which is
 surface-local — equivalent here, since this surface never sets a buffer
 scale or transform.
 ---
- include/aquamarine/backend/Wayland.hpp |  4 +++
- src/backend/Wayland.cpp                | 50 +++++++++++++++++++++++---
- 2 files changed, 50 insertions(+), 4 deletions(-)
+ include/aquamarine/backend/Wayland.hpp |  4 ++
+ src/backend/Wayland.cpp                | 76 +++++++++++++++++++++++---
+ 2 files changed, 72 insertions(+), 8 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
 index 63b9ab5..4088d02 100644
@@ -56,7 +67,7 @@ index 63b9ab5..4088d02 100644
  
          // What presentSHM managed to do with a frame. Most ways a copy can fail say
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 9e39833..93a7dd6 100644
+index 9e39833..44a36fe 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -1009,6 +1009,8 @@ bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32
@@ -68,15 +79,52 @@ index 9e39833..93a7dd6 100644
      }
  
      shmState.lastSlot       = SHM_SLOTS - 1;
-@@ -1093,6 +1095,17 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
-     const size_t WIDTH  = (size_t)size.x;
-     const size_t HEIGHT = (size_t)size.y;
+@@ -1072,10 +1074,33 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+     if (!reconfigureSHMPool(size, format))
+         return eSHMPresent::SHM_PRESENT_FATAL;
  
 +    // What changed since the frame the host is showing. A consumer that commits a buffer
-+    // without saying is treated as having changed everything.
++    // without saying is treated as having changed everything. Computed up here, ahead of
++    // everything that can bail, because every exit below needs it.
 +    CRegion frameDamage = (state->internalState.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) ? state->internalState.damage.copy() : CRegion{0., 0., size.x, size.y};
 +    frameDamage.intersect(CRegion{0., 0., size.x, size.y});
 +
++    // Dropping a frame still has to leave the bookkeeping true, and this is the last moment
++    // anything knows these pixels changed: commit() runs state->onCommit() for every
++    // outcome short of FATAL, and that clears the consumer's damage whether or not we
++    // presented. Nobody will mention this region again.
++    //
++    // The frame was rendered and thrown away, so EVERY slot is now out of date there —
++    // including the one we were about to write, which is why this adds to all of them
++    // rather than all-but-one the way the success path does. Whichever slot presents next
++    // carries the region in its copy and repairs itself. Without this, a skipped frame's
++    // damage is copied into no slot at all, and two of the three can show stale pixels
++    // there indefinitely, until something happens to redamage that exact region.
++    auto skipFrame = [&]() {
++        for (auto& s : shmState.slots)
++            s.missedDamage.add(frameDamage);
++        return eSHMPresent::SHM_PRESENT_SKIP;
++    };
++
+     // acquireSHMSlot logs its own (one-shot) warning when it comes back empty.
+     auto* slot = acquireSHMSlot();
+     if (!slot)
+-        return eSHMPresent::SHM_PRESENT_SKIP;
++        return skipFrame();
+ 
+     // The pool was just reconfigured to `size`, so a buffer of any other size means the
+     // consumer handed us a frame from a swapchain generation that no longer matches the
+@@ -1087,12 +1112,18 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+             backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: rendered buffer is {} but the mode is {}, skipping the copy", name, buffer->size, size));
+             shmState.warnedCopyFail = true;
+         }
+-        return eSHMPresent::SHM_PRESENT_SKIP;
++        return skipFrame();
+     }
+ 
+     const size_t WIDTH  = (size_t)size.x;
+     const size_t HEIGHT = (size_t)size.y;
+ 
 +    // This slot last held some older frame, so bringing it up to date takes the damage it
 +    // missed as well. Everything it missed plus everything that changed now is, by
 +    // induction, exactly the set of pixels where it differs from the frame just rendered.
@@ -86,8 +134,21 @@ index 9e39833..93a7dd6 100644
      auto [src, srcFormat, srcLen] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
  
      // gbm_bo_map() can fail per frame and says nothing about the next one — on WSL's d3d12
-@@ -1128,16 +1141,45 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
-         return eSHMPresent::SHM_PRESENT_SKIP;
+@@ -1104,7 +1135,7 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+             shmState.warnedCopyFail = true;
+         }
+         buffer->endDataPtr();
+-        return eSHMPresent::SHM_PRESENT_SKIP;
++        return skipFrame();
+     }
+ 
+     // THE stride: the one gbm_bo_map() reported. Not the dmabuf attribute stride — WSL's
+@@ -1125,19 +1156,48 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+             shmState.warnedCopyFail = true;
+         }
+         buffer->endDataPtr();
+-        return eSHMPresent::SHM_PRESENT_SKIP;
++        return skipFrame();
      }
  
 -    for (size_t y = 0; y < HEIGHT; ++y) {
