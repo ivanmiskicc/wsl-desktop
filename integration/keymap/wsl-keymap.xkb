@@ -1,0 +1,40 @@
+// wsl-keymap.xkb — the wsl-desktop project's XKB keymap.
+//
+// Loaded directly by Hyprland via `input:kb_file`. Without this file every
+// `$mainMod` bind in the shipped Hyprland config (Task 16) is dead: WSLg's
+// own RDP client (msrdc.exe) swallows the physical Super/Windows key
+// before Weston/aquamarine/Hyprland ever see a scancode for it — that is
+// what integration/windows/super-router.ps1 (W1) exists to work around, by
+// translating a physical Super press into an F24 press while msrdc.exe
+// owns the foreground window on the Windows side.
+//
+// This keymap is the other half of that translation: it maps the FK24
+// keycode (evdev keycode 202 — see the FK24 entry in the system's own
+// /usr/share/X11/xkb/keycodes/evdev) to the Super_L keysym and folds it
+// into Mod4, so once super-router.ps1 has turned a Super press into an F24
+// press, Hyprland sees an ordinary working Super/Mod4 modifier. us layout,
+// otherwise unmodified from stock evdev/pc/us.
+//
+// Validate: xkbcomp -w0 integration/keymap/wsl-keymap.xkb /tmp/out.xkm
+// (no live X/Wayland display needed for this check — see task-14-report.md).
+
+xkb_keymap {
+    xkb_keycodes  { include "evdev+aliases(qwerty)" };
+    xkb_types     { include "complete" };
+    xkb_compat    { include "complete" };
+    xkb_symbols   {
+        include "pc+us+inet(evdev)"
+
+        // FK24 carries no symbol in stock evdev/inet — bind it to
+        // Super_L and fold it into Mod4 explicitly. (The included "pc"
+        // component's own `modifier_map Mod4 { Super_L, Super_R };` binds
+        // Mod4 by keysym name and would already pick this up once FK24
+        // emits Super_L, but the explicit modifier_map below is kept too:
+        // it is what the spec calls for, and it means this key's Mod4
+        // membership does not depend on that inherited, easy-to-miss
+        // side effect surviving future include changes.)
+        key <FK24> { [ Super_L ] };
+        modifier_map Mod4 { <FK24> };
+    };
+    xkb_geometry  { include "pc(pc105)" };
+};
