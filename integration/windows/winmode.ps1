@@ -62,7 +62,8 @@
 .NOTES
     Syntax-only verified in this repo (no Windows box available in this
     dev environment) -- see integration/launcher/get-display-mode.ps1's
-    .NOTES for how, and task-14-report.md for the pwsh parse output.
+    .NOTES for how, and integration/windows/README.md's manual test
+    checklist for what that leaves for a real Windows PC.
 #>
 
 [CmdletBinding()]

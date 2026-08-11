@@ -95,13 +95,17 @@ nothing visible appears either way.)
 
 Independent of anything above, but relevant to using WSLg as a daily
 desktop: `docs/traps.md` #2 — host sleep was observed killing the WSL VM
-37 of 40 times within ~21s of wake. Fix once, from an elevated or
-ordinary Windows terminal (no admin rights needed for the AC-only
-`standby-timeout-ac` setting):
+37 of 40 times within ~21s of wake. Fix once, from a Windows terminal:
 
 ```powershell
 powercfg /change standby-timeout-ac 0
 ```
+
+An ordinary (non-elevated) terminal is usually enough for the AC-only
+`standby-timeout-ac` setting, but that is not guaranteed — whether it is
+depends on the machine's power policy and whether the active scheme is
+managed by group policy. If it errors, re-run it from an elevated
+terminal.
 
 This disables the AC-power sleep timer entirely (the machine will not go
 to sleep on its own while plugged in). It's a machine-wide Windows power
@@ -126,8 +130,14 @@ process holding a global low-level keyboard hook — it reads keyboard
 events system-wide (as any `WH_KEYBOARD_LL` hook must, to see Super/Alt-
 Tab/Ctrl+Esc at all) but only acts on them while the foreground window
 belongs to `msrdc.exe`; see the script's own header comment for exactly
-what it does and does not do with that access. It writes nothing to disk
-and makes no network connections.
+what it does and does not do with that access. It makes no network
+connections, and writes nothing to disk itself — with one indirect
+exception worth naming: `Add-Type` compiles the script's embedded C# at
+every startup, and the .NET/Roslyn machinery behind it writes the
+resulting assembly to a transient file under `%TEMP%`. That is the
+runtime's doing, not this script's, and nothing of ours persists there,
+but "writes nothing to disk" would be too strong a claim to make without
+it.
 
 ## Uninstall
 
@@ -174,9 +184,12 @@ After this, nothing from this task remains anywhere on the system.
 
 ## Manual test checklist (real Windows PC — golden-device pass)
 
-Nothing below can be exercised in the Linux dev sandbox this task was
-built in (no `user32.dll`, no `System.Windows.Forms` on Linux .NET — see
-`task-14-report.md`). This is the actual acceptance test.
+Nothing below can be exercised in the Linux dev sandbox this was built in
+(no `user32.dll`, no `System.Windows.Forms` on Linux .NET — the scripts
+are parse-checked and their embedded C# is Roslyn-compiled against stub
+types there, which is as far as Linux goes; `docs/verification.md` §6 is
+the full list of what that leaves open). This is the actual acceptance
+test.
 
 **super-router.ps1:**
 

@@ -50,9 +50,9 @@
     does) so that default is never load-bearing.
 
 .NOTES
-    HARD RULES from task-14-brief.md (each one was a real failure in an
-    earlier build) and where each is implemented — see task-14-report.md
-    for the same table with line numbers:
+    HARD RULES from Task 14 of
+    docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md (each one was
+    a real failure in an earlier build) and where each is implemented:
 
       - hook callback does near-zero work            -> HookCallback()
       - cache msrdc PIDs on a timer, compare integers -> RefreshMsrdcPids() / s_msrdcPids / ForegroundIsMsrdc()
@@ -89,7 +89,7 @@
     syntax, PLUS the embedded C# actually compiled with Roslyn (via
     `Add-Type -TypeDefinition`, against a minimal local stub of the
     `System.Windows.Forms` types it references, since that assembly does
-    not exist on Linux .NET) — see task-14-report.md for both outputs.
+    not exist on Linux .NET).
     The Add-Type/P-Invoke bodies target user32.dll and cannot EXECUTE on
     Linux; behavioral verification is a manual test pass on
     a real Windows PC (README.md's checklist).
@@ -100,7 +100,12 @@ $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Windows.Forms
 
-$source = @"
+# SINGLE-quoted here-string (@'...'@), not @"..."@ (docs/traps.md #14): a
+# double-quoted one is live, so PowerShell itself would interpret any `$` or
+# backtick in the C# below before Add-Type ever saw it — and ParseFile cannot
+# see inside a here-string body to catch what that mangles. Nothing here needs
+# interpolation, so the whole bug class is closed by construction.
+$source = @'
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -551,7 +556,7 @@ public static class WslDesktopRouter
         }
     }
 }
-"@
+'@
 
 Add-Type -TypeDefinition $source -ReferencedAssemblies 'System.Windows.Forms' -Language CSharp
 
