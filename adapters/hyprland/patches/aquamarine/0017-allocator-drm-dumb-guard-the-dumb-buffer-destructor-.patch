@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 13:37:02 +0200
+Subject: [PATCH 17/17] allocator/drm-dumb: guard the dumb-buffer destructor's
+ weak allocator deref
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+CDRMDumbBuffer holds only a weak pointer to its CDRMDumbAllocator, and
+teardown order does not guarantee the allocator (and the drm fd it wraps)
+outlives every buffer it handed out — on shutdown the backend can go first.
+The destructor dereferenced that weak pointer unconditionally (both for the
+trace log and for the final drmModeDestroyDumbBuffer call), which was 5
+recorded crashes at the same offset in the prior implementation once that
+ordering actually happened.
+
+Lock the weak pointer first and return early if it's expired. Closing a drm
+fd already releases every dumb-buffer handle allocated through it (kernel
+DRM semantics), so skipping the explicit destroy in that case leaks
+nothing — only the local mmap (independent of the fd's lifetime) still
+needs unmapping, which now happens unconditionally before the allocator
+check.
+---
+ src/allocator/DRMDumb.cpp | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/allocator/DRMDumb.cpp b/src/allocator/DRMDumb.cpp
+index 09a9990..e1bd0cc 100644
+--- a/src/allocator/DRMDumb.cpp
++++ b/src/allocator/DRMDumb.cpp
+@@ -63,15 +63,26 @@ Aquamarine::CDRMDumbBuffer::CDRMDumbBuffer(const SAllocatorBufferParams& params,
+ Aquamarine::CDRMDumbBuffer::~CDRMDumbBuffer() {
+     events.destroy.emit();
+ 
+-    TRACE(allocator->backend->log(AQ_LOG_TRACE, std::format("DRM Dumb: dropping buffer {}", primeFD)));
+-
+     if (handle == 0)
+         return;
+ 
+     if (data)
+         munmap(data, bufferLen);
+ 
+-    drmModeDestroyDumbBuffer(allocator->drmFD(), handle);
++    // Teardown order does not guarantee the allocator outlives every buffer it handed out —
++    // on shutdown the backend (and the drm fd the allocator wraps) can already be gone by
++    // the time this buffer's last reference drops. Dereferencing the weak pointer
++    // unconditionally here was 5 recorded crashes at the same offset in the prior
++    // implementation. Closing a drm fd already releases every dumb-buffer handle allocated
++    // through it (kernel DRM semantics), so skipping the explicit destroy below once the
++    // allocator is gone leaks nothing.
++    auto lockedAllocator = allocator.lock();
++    if (!lockedAllocator)
++        return;
++
++    TRACE(lockedAllocator->backend->log(AQ_LOG_TRACE, std::format("DRM Dumb: dropping buffer {}", primeFD)));
++
++    drmModeDestroyDumbBuffer(lockedAllocator->drmFD(), handle);
+ }
+ 
+ eBufferCapability Aquamarine::CDRMDumbBuffer::caps() {

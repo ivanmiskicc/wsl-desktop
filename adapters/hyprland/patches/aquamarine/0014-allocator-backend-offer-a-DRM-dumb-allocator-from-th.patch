@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 13:34:32 +0200
+Subject: [PATCH 14/17] allocator/backend: offer a DRM-dumb allocator from the
+ Wayland backend
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Shares the Wayland backend's own drmState.fd with a new CDRMDumbAllocator
+(getAllocators() now returns both, same shape as the real DRM backend's
+{primaryAllocator, dumbAllocator}). This is what lets Hyprland's
+cursor:use_cpu_buffer path (aq-dumb-wayland) exist at all against this
+backend: a dumb buffer is one coherent kernel mmap, sidestepping Mesa
+d3d12's gbm_bo_map() not being coherent between a write/GL-render and a
+later read map of the same bo.
+
+Also fixes CDRMDumbAllocator::create()'s capability check, needed for this
+to work on vgem (the virtual GEM driver headless/virtual-GPU setups use):
+drmGetCap(DRM_CAP_DUMB_BUFFER) answers ENOTSUP there even though CREATE_DUMB
+works fine — the cap gates on DRIVER_MODESET, which a display-less driver
+never has, regardless of dumb-buffer support. Probe for real support
+instead: allocate and immediately free a throwaway 64x64 buffer.
+---
+ include/aquamarine/backend/Wayland.hpp |  9 +++++++++
+ src/allocator/DRMDumb.cpp              | 17 ++++++++++-------
+ src/backend/Wayland.cpp                | 16 +++++++++++++++-
+ 3 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index 84a19aa..7ad6034 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -19,6 +19,7 @@ namespace Aquamarine {
+     class CWaylandBackend;
+     class CWaylandOutput;
+     class CWaylandPointer;
++    class CDRMDumbAllocator;
+ 
+     typedef std::function<void(void)> FIdleCallback;
+ 
+@@ -279,6 +280,14 @@ namespace Aquamarine {
+             std::string nodeName = "";
+         } drmState;
+ 
++        // Shares drmState.fd with the GBM allocator. Offered alongside it (see
++        // getAllocators()) so a consumer whose cursor path wants a coherent CPU-mappable
++        // buffer — Hyprland's cursor:use_cpu_buffer — has somewhere to get one; see
++        // CWaylandOutput::setCursor(). Null whenever CDRMDumbAllocator::create() refuses
++        // (no primary node, driver doesn't support dumb buffers) — every caller already
++        // treats that as "no cpu cursor buffers available".
++        Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator> dumbAllocator;
++
+         friend class CBackend;
+         friend class CWaylandKeyboard;
+         friend class CWaylandPointer;
+diff --git a/src/allocator/DRMDumb.cpp b/src/allocator/DRMDumb.cpp
+index ca4d911..09a9990 100644
+--- a/src/allocator/DRMDumb.cpp
++++ b/src/allocator/DRMDumb.cpp
+@@ -116,16 +116,19 @@ SP<CDRMDumbAllocator> Aquamarine::CDRMDumbAllocator::create(int drmfd_, Hyprutil
+         return nullptr;
+     }
+ 
+-    uint64_t hasDumb = 0;
+-    if (drmGetCap(drmfd_, DRM_CAP_DUMB_BUFFER, &hasDumb) < 0) {
+-        backend_->log(AQ_LOG_ERROR, "DRM Dumb: Failed to query hasDumb");
++    // drmGetCap(DRM_CAP_DUMB_BUFFER) answers ENOTSUP on vgem even though CREATE_DUMB works
++    // fine there: the cap gates on DRIVER_MODESET, which a virtual, display-less driver like
++    // vgem never has, regardless of whether it supports dumb buffers. Trusting it would
++    // refuse the allocator on exactly the headless/virtual-GPU setups it exists for. Probe
++    // for real support instead: allocate, then immediately free, a throwaway 64x64 buffer.
++    uint32_t probeHandle = 0, probeStride = 0;
++    uint64_t probeSize   = 0;
++    if (drmModeCreateDumbBuffer(drmfd_, 64, 64, 32, 0, &probeHandle, &probeStride, &probeSize) < 0) {
++        backend_->log(AQ_LOG_ERROR, "DRM Dumb: probe allocation failed, gpu driver doesn't support dumb buffers!");
+         return nullptr;
+     }
+ 
+-    if (!hasDumb) {
+-        backend_->log(AQ_LOG_ERROR, "DRM Dumb: hasDumb is false, gpu driver doesn't support dumb buffers!");
+-        return nullptr;
+-    }
++    drmModeDestroyDumbBuffer(drmfd_, probeHandle);
+ 
+     auto a  = SP<CDRMDumbAllocator>(new CDRMDumbAllocator(drmfd_, backend_));
+     a->self = a;
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 07be6d6..e278f27 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -1,5 +1,6 @@
+ #include <algorithm>
+ #include <aquamarine/backend/Wayland.hpp>
++#include <aquamarine/allocator/DRMDumb.hpp>
+ #include <wayland.hpp>
+ #include <xdg-shell.hpp>
+ #include "Shared.hpp"
+@@ -205,6 +206,19 @@ bool Aquamarine::CWaylandBackend::start() {
+         }
+     }
+ 
++    // Offer a DRM-dumb allocator alongside the GBM one, sharing drmState.fd, so a cursor
++    // buffer can come from a coherent kernel mmap instead of a GBM bo — see setCursor() for
++    // why that matters. CDRMDumbAllocator::create() already logs and returns null on any
++    // failure (no primary node, driver doesn't support dumb buffers); getAllocators() hands
++    // that null through unchanged, same as the real DRM backend does for its own.
++    if (drmState.fd >= 0) {
++        dumbAllocator = CDRMDumbAllocator::create(drmState.fd, backend);
++        if (dumbAllocator)
++            backend->log(AQ_LOG_DEBUG, "aq-dumb-wayland: DRM-dumb allocator available, cursor cpu_buffer path can be offered");
++        else
++            backend->log(AQ_LOG_DEBUG, "aq-dumb-wayland: DRM-dumb allocator unavailable, cursor cpu_buffer path stays disabled");
++    }
++
+     dispatchEvents();
+ 
+     createOutput();
+@@ -641,7 +655,7 @@ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
+ }
+ 
+ std::vector<SP<IAllocator>> Aquamarine::CWaylandBackend::getAllocators() {
+-    return {backend->primaryAllocator};
++    return {backend->primaryAllocator, dumbAllocator};
+ }
+ 
+ Hyprutils::Memory::CWeakPointer<IBackendImplementation> Aquamarine::CWaylandBackend::getPrimary() {

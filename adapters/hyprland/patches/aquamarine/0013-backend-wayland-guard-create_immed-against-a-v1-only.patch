@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 12:47:46 +0200
-Subject: [PATCH 13/13] backend/wayland: guard create_immed against a v1-only
+Subject: [PATCH 13/17] backend/wayland: guard create_immed against a v1-only
  dmabuf host
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 13:36:34 +0200
+Subject: [PATCH 16/17] backend/wayland: add AQ_CURSOR_DIAG cursor-submission
+ diagnostics
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Logs each cursor submission's size/fourcc/stride, plus a 3-bucket alpha
+histogram (opaque/partial/fully-transparent pixel counts) for the CPU-upload
+path, where the pixel data is actually readable. The histogram walks rows
+at the buffer's own stride rather than assuming a packed width*4 row —
+this diagnostic is what caught the stride-from-bufLen bug fixed in the
+previous commit (every row past the first sampling padding instead of
+pixels reads back as one uniform, wrong bucket instead of a real cursor
+shape). The dmabuf hardware-import branch logs size/fourcc/stride
+alongside it but says plainly why no histogram is included: reading a
+GPU-side buffer back for diagnostics would risk exactly the write/read
+incoherence (Mesa d3d12's gbm_bo_map) this whole cursor chain exists to
+avoid.
+---
+ src/backend/Wayland.cpp | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 2b17379..92696f4 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -1420,6 +1420,33 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
+     sched.frameReady.emit();
+ }
+ 
++// AQ_CURSOR_DIAG=1: log each cursor submission's size/fourcc/stride and a 3-bucket alpha
++// histogram (opaque / partial / fully transparent pixel counts), walked at `stride` rather
++// than an assumed packed width*4 row — this is exactly what caught the stride-from-bufLen
++// bug, where every row past the first sampled padding instead of pixel data and the
++// histogram came back as one uniform (wrong) bucket instead of a real cursor shape.
++static void logCursorDiagCPU(Hyprutils::Memory::CWeakPointer<CBackend> backend, const std::string& outputName, const Vector2D& size, uint32_t format, uint32_t stride,
++                              const uint8_t* data) {
++    size_t     opaque = 0, partial = 0, transparent = 0;
++    const auto W = (size_t)size.x, H = (size_t)size.y;
++
++    for (size_t y = 0; y < H; ++y) {
++        const uint8_t* row = data + y * stride;
++        for (size_t x = 0; x < W; ++x) {
++            const uint8_t alpha = row[x * 4 + 3];
++            if (alpha == 0)
++                ++transparent;
++            else if (alpha == 255)
++                ++opaque;
++            else
++                ++partial;
++        }
++    }
++
++    backend->log(AQ_LOG_DEBUG, std::format("AQ_CURSOR_DIAG: Output {}: {}x{} {} cursor, stride {}, alpha histogram: {} opaque / {} partial / {} transparent (of {} px)", outputName,
++                                           (int)size.x, (int)size.y, fourccToName(format), stride, opaque, partial, transparent, W * H));
++}
++
+ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+     if (!buffer) {
+         cursorState.cursorBuffer.reset();
+@@ -1480,6 +1507,10 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+         }
+ 
+         memcpy(data, pixelData, bufLen);
++
++        if (envEnabled("AQ_CURSOR_DIAG"))
++            logCursorDiagCPU(backend->backend, name, size, format, stride, (const uint8_t*)data);
++
+         munmap(data, bufLen);
+ 
+         auto pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(fd, bufLen));
+@@ -1514,6 +1545,12 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+             return false;
+         }
+ 
++        if (envEnabled("AQ_CURSOR_DIAG"))
++            backend->backend->log(AQ_LOG_DEBUG,
++                                  std::format("AQ_CURSOR_DIAG: Output {}: {}x{} {} cursor via dmabuf import, stride {} (alpha histogram unavailable: GPU-side buffer, no coherent "
++                                              "CPU read)",
++                                              name, (int)dmaAttrs.size.x, (int)dmaAttrs.size.y, fourccToName(dmaAttrs.format), dmaAttrs.strides.at(0)));
++
+         auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
+         // PROTOCOL: zwp_linux_buffer_params_v1.create_immed is a v2+ request. A v1-only host

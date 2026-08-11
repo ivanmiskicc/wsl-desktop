@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 10:01:43 +0200
-Subject: [PATCH 10/13] backend/wayland: copy and report only damaged rects in
+Subject: [PATCH 10/17] backend/wayland: copy and report only damaged rects in
  shm mode
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

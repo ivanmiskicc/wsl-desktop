@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 13:11:02 +0200
-Subject: [PATCH 12/13] backend/wayland: withhold a buffer that violates a
+Subject: [PATCH 12/17] backend/wayland: withhold a buffer that violates a
  mandatory size
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

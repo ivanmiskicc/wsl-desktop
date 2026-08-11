@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 09:59:28 +0200
-Subject: [PATCH 09/13] backend/wayland: fall back to software cursors in shm
+Subject: [PATCH 09/17] backend/wayland: fall back to software cursors in shm
  mode
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

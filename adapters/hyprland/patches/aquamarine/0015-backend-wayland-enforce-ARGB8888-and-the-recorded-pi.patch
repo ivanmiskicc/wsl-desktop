@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 13:35:55 +0200
+Subject: [PATCH 15/17] backend/wayland: enforce ARGB8888 and the recorded
+ pitch for cursor uploads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+setCursor() gains a CPU-upload path (via wl_shm) for any DATAPTR-capable
+buffer, not just a genuine shm one — this is what lets a DRM-dumb cursor
+buffer (previous commit) actually reach the host: it reports
+BUFFER_TYPE_DMABUF, but its dmabuf import is unusable in shm mode (no
+zwp_linux_dmabuf_v1), and its coherent CPU mmap is exactly what beginDataPtr
+needs instead. A DATAPTR-capable buffer still prefers the real dmabuf
+import when dmabuf is actually usable, so normal operation is unchanged.
+
+Both the CPU-upload and dmabuf-import branches now refuse a non-ARGB8888
+buffer outright rather than attach it: GBM answers cursor requests with
+XRGB8888, and wl_shm's XRGB8888 has no alpha channel at all, so a
+transparent cursor pixel renders fully opaque — a solid black square.
+Attaching nothing leaves the host's own arrow on screen instead.
+getCursorFormats() now advertises only ARGB8888 in shm mode (new
+SHM_CURSOR_FORMATS, split from SHM_RENDER_FORMATS) to steer the consumer
+away from the format that triggers this on the CPU path in the first
+place.
+
+The wl_shm pool's stride is now always the buffer's own recorded pitch,
+never derived from bufLen/height: a DRM-dumb buffer's bufLen is
+page-aligned (4096 for a 24x24 cursor), and walking rows at a stride
+derived from that samples padding past row 0 instead of pixel data — an
+invisible cursor, not merely a wrong-looking one.
+
+Also fixes two related bugs the shm-mode dmabuf refusal (0009) had:
+cursorState mutations (cursorBuffer, hotspot) now happen exactly once, all
+together, only once a buffer has actually been accepted — the old code set
+cursorBuffer/hotspot to the incoming values up front and only rolled back
+cursorBuffer on refusal, leaving cursorWlBuffer and hotspot pointing at
+mismatched old/new state. And the cursor wl_surface is now created lazily,
+only once there is a buffer ready to attach to it, instead of unconditionally
+at the top of every call — in shm mode, where every call used to hit one of
+the refusal paths (no CPU-upload path existed before this commit), that
+meant a wl_surface got created and immediately orphaned on every single
+setCursor() call.
+---
+ src/backend/Wayland.cpp | 103 ++++++++++++++++++++++++++++++++--------
+ 1 file changed, 82 insertions(+), 21 deletions(-)
+
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index e278f27..2b17379 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -81,6 +81,16 @@ static const std::vector<SDRMFormat> SHM_RENDER_FORMATS = {
+     SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}},
+ };
+ 
++// The cursor buffer must be ARGB8888 end to end: wl_shm's XRGB8888 carries no alpha channel,
++// and a cursor pixel meant to be transparent renders fully opaque under it — a solid black
++// square instead of an arrow. Advertising only ARGB8888 for cursors in shm mode steers the
++// consumer away from ever asking for the format that triggers it; see the matching runtime
++// guard in CWaylandOutput::setCursor for the path this can't reach (a GBM-answered buffer
++// that arrives XRGB8888 anyway).
++static const std::vector<SDRMFormat> SHM_CURSOR_FORMATS = {
++    SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}},
++};
++
+ Aquamarine::CWaylandBackend::~CWaylandBackend() {
+     outputs.clear();
+     keyboards.clear();
+@@ -645,7 +655,7 @@ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getCursorFormats() {
+     if (shmMode)
+-        return SHM_RENDER_FORMATS;
++        return SHM_CURSOR_FORMATS;
+ 
+     return dmabufFormats;
+ }
+@@ -1411,14 +1421,6 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
+ }
+ 
+ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+-    if (!cursorState.cursorSurface)
+-        cursorState.cursorSurface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
+-
+-    if (!cursorState.cursorSurface) {
+-        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a wl_surface for the cursor", name));
+-        return false;
+-    }
+-
+     if (!buffer) {
+         cursorState.cursorBuffer.reset();
+         cursorState.cursorWlBuffer.reset();
+@@ -1427,11 +1429,41 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+         return true;
+     }
+ 
+-    cursorState.cursorBuffer = buffer;
+-    cursorState.hotspot      = hotspot;
++    auto shmAttrs = buffer->shm();
++    auto dmaAttrs = buffer->dmabuf();
++
++    // A "hardware" cursor, per the spec this implements, is a buffer on its own wl_surface
++    // that the host moves independently of the content frame rate — nothing about that
++    // requires the upload itself to be a dmabuf import. A CPU-mappable buffer (e.g.
++    // CDRMDumbBuffer, see DRMDumb.hpp) gets the exact same benefit by copying through
++    // wl_shm instead, which is also the only route available at all once there is no
++    // zwp_linux_dmabuf_v1 to import through (shm mode, e.g. under WSLg) — that's what lets
++    // Hyprland's cursor:use_cpu_buffer path exist here in the first place. A DATAPTR-capable
++    // buffer still prefers the real dmabuf import below when one is actually usable, so
++    // normal (non-shm) operation is unchanged.
++    const bool viaCPU = shmAttrs.success || (dmaAttrs.success && (buffer->caps() & BUFFER_CAPABILITY_DATAPTR) && (backend->shmMode || !backend->waylandState.dmabuf));
++
++    Hyprutils::Memory::CSharedPointer<CCWlBuffer> newWlBuffer;
++
++    if (viaCPU) {
++        const Vector2D size   = shmAttrs.success ? shmAttrs.size : dmaAttrs.size;
++        const uint32_t format = shmAttrs.success ? shmAttrs.format : dmaAttrs.format;
++        // The wl_shm pool's stride is the buffer's own recorded pitch, NEVER bufLen/height:
++        // a DRM-dumb buffer's bufLen is page-aligned (4096 for a 24x24 cursor), and walking
++        // rows at a stride derived from that samples padding instead of pixels past row 0 —
++        // an invisible cursor, not merely a wrong-looking one.
++        const uint32_t stride = shmAttrs.success ? (uint32_t)shmAttrs.stride : dmaAttrs.strides.at(0);
++
++        // GBM answers cursor requests with XRGB8888, and wl_shm's XRGB8888 carries no alpha
++        // channel at all — a pixel meant to be transparent renders fully opaque, i.e. a
++        // solid black square. Attach nothing rather than that: the host keeps drawing its
++        // own arrow, which beats a black box every time.
++        if (format != DRM_FORMAT_ARGB8888) {
++            backend->backend->log(AQ_LOG_ERROR,
++                                  std::format("Output {}: refusing a {} cursor buffer (need ARGB8888 for a wl_shm cursor), keeping the host cursor", name, fourccToName(format)));
++            return false;
++        }
+ 
+-    if (buffer->shm().success) {
+-        auto attrs                    = buffer->shm();
+         auto [pixelData, fmt, bufLen] = buffer->beginDataPtr(0);
+ 
+         int fd = allocateSHMFile(bufLen);
+@@ -1457,19 +1489,28 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+             return false;
+         }
+ 
+-        cursorState.cursorWlBuffer = makeShared<CCWlBuffer>(pool->sendCreateBuffer(0, attrs.size.x, attrs.size.y, attrs.stride, shmFormatFromDRM(attrs.format)));
++        newWlBuffer = makeShared<CCWlBuffer>(pool->sendCreateBuffer(0, size.x, size.y, stride, shmFormatFromDRM(format)));
+ 
+         pool.reset();
+ 
+         close(fd);
+-    } else if (auto attrs = buffer->dmabuf(); attrs.success) {
++    } else if (dmaAttrs.success) {
+         // In shm mode there is no zwp_linux_dmabuf_v1 to import the cursor through — this
+         // branch would fault on a null proxy. Refuse the hardware cursor instead: every
+         // consumer treats a false here as "composite it into the frame yourself", and the
+         // shm present path above carries that just fine.
+         if (backend->shmMode || !backend->waylandState.dmabuf) {
+             TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("Output {}: no dmabuf import for a cursor in shm mode, falling back to a software cursor", name)));
+-            cursorState.cursorBuffer.reset();
++            return false;
++        }
++
++        // Same ARGB8888 requirement as the CPU path above: a GBM cursor bo that comes back
++        // XRGB8888 has no alpha to lose to wl_shm, but it would still paint every
++        // transparent pixel of the cursor image opaque once the host composites the
++        // surface. Refuse it here too rather than attach a black box.
++        if (dmaAttrs.format != DRM_FORMAT_ARGB8888) {
++            backend->backend->log(AQ_LOG_ERROR,
++                                  std::format("Output {}: refusing a {} cursor buffer (need ARGB8888), keeping the host cursor", name, fourccToName(dmaAttrs.format)));
+             return false;
+         }
+ 
+@@ -1489,25 +1530,45 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+             backend->backend->log(AQ_LOG_ERROR,
+                                   std::format("Output {}: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing a hardware cursor", name, params->version()));
+             params->sendDestroy();
+-            cursorState.cursorBuffer.reset();
+             return false;
+         }
+ 
+-        for (int i = 0; i < attrs.planes; ++i) {
+-            params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
++        for (int i = 0; i < dmaAttrs.planes; ++i) {
++            params->sendAdd(dmaAttrs.fds.at(i), i, dmaAttrs.offsets.at(i), dmaAttrs.strides.at(i), dmaAttrs.modifier >> 32, dmaAttrs.modifier & 0xFFFFFFFF);
+         }
+ 
+-        cursorState.cursorWlBuffer = makeShared<CCWlBuffer>(params->sendCreateImmed(attrs.size.x, attrs.size.y, attrs.format, (zwpLinuxBufferParamsV1Flags)0));
++        newWlBuffer = makeShared<CCWlBuffer>(params->sendCreateImmed(dmaAttrs.size.x, dmaAttrs.size.y, dmaAttrs.format, (zwpLinuxBufferParamsV1Flags)0));
+     } else {
+         backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a buffer for cursor: No known attrs (tried dmabuf / shm)", name));
+         return false;
+     }
+ 
+-    if (!cursorState.cursorWlBuffer) {
++    if (!newWlBuffer) {
+         backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a buffer for cursor", name));
+         return false;
+     }
+ 
++    // Only now that a usable buffer actually exists do we touch cursorState or create the
++    // cursor wl_surface: an earlier eager creation (before any of the checks above) meant
++    // shm mode created that wl_surface on every setCursor() call and then never attached
++    // anything to it, since the pre-A7 code had no CPU-upload path and always hit one of
++    // the refusals above. Same reasoning kept every early return above from mutating
++    // cursorState.{cursorBuffer,cursorWlBuffer,hotspot}: a refused buffer used to reset
++    // cursorBuffer alone, leaving the old cursorWlBuffer attached under the new hotspot —
++    // a mismatched, half-updated cursor rather than the untouched last-good one this keeps
++    // now.
++    if (!cursorState.cursorSurface)
++        cursorState.cursorSurface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
++
++    if (!cursorState.cursorSurface) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a wl_surface for the cursor", name));
++        return false;
++    }
++
++    cursorState.cursorBuffer   = buffer;
++    cursorState.cursorWlBuffer = newWlBuffer;
++    cursorState.hotspot        = hotspot;
++
+     cursorState.cursorSurface->sendSetBufferScale(1);
+     cursorState.cursorSurface->sendSetBufferTransform(WL_OUTPUT_TRANSFORM_NORMAL);
+     cursorState.cursorSurface->sendAttach(cursorState.cursorWlBuffer.get(), 0, 0);
