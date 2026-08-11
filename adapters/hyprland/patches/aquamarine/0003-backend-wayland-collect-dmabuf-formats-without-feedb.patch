@@ -23,10 +23,17 @@ that case, so fall back to opening a device from AQ_DRM_DEVICES for
 the render node — the same fallback CBackend::start() already uses
 when no implementation offers a DRM fd. Apply the same fallback on
 the v4 path if the feedback roundtrip never names a node.
+
+Log a summary line with the collected format count and a per-format
+line for each format/modifier pair, mirroring the feedback path's
+own per-format logging, plus a warning when the server sends nothing
+at all — this path's correctness can only be checked by review right
+now (no v1-v3 dmabuf host in this environment), so its logging is the
+only field diagnostic available once it runs against a real one.
 ---
  include/aquamarine/backend/Wayland.hpp |  1 +
- src/backend/Wayland.cpp                | 69 +++++++++++++++++++++++++-
- 2 files changed, 69 insertions(+), 1 deletion(-)
+ src/backend/Wayland.cpp                | 83 +++++++++++++++++++++++++-
+ 2 files changed, 83 insertions(+), 1 deletion(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
 index c9ed136..424bcc9 100644
@@ -41,7 +48,7 @@ index c9ed136..424bcc9 100644
          //
          Hyprutils::Memory::CWeakPointer<CBackend>                        backend;
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index e7f0c66..cd5013e 100644
+index e7f0c66..93b22eb 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -4,6 +4,7 @@
@@ -52,7 +59,7 @@ index e7f0c66..cd5013e 100644
  #include <cstring>
  #include <xf86drm.h>
  #include <gbm.h>
-@@ -373,7 +374,72 @@ void Aquamarine::CWaylandBackend::initShell() {
+@@ -373,7 +374,86 @@ void Aquamarine::CWaylandBackend::initShell() {
      waylandState.xdg->setPing([](CCXdgWmBase* r, uint32_t serial) { r->sendPong(serial); });
  }
  
@@ -117,6 +124,20 @@ index e7f0c66..cd5013e 100644
 +
 +        wl_display_roundtrip(waylandState.display);
 +
++        if (dmabufFormats.empty())
++            backend->log(AQ_LOG_WARNING, "zwp_linux_dmabuf_v1: no formats advertised without feedback (server sent no format/modifier events)");
++        else {
++            backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: collected {} format(s) without feedback", dmabufFormats.size()));
++
++            for (auto const& fmt : dmabufFormats) {
++                for (auto const& mod : fmt.modifiers) {
++                    auto modName = drmGetFormatModifierName(mod);
++                    backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: Got format {} with modifier {}", fourccToName(fmt.drmFormat), modName ? modName : "UNKNOWN"));
++                    free(modName);
++                }
++            }
++        }
++
 +        drmState.fd = openExplicitDRMDevice();
 +
 +        return true;
@@ -125,7 +146,7 @@ index e7f0c66..cd5013e 100644
      waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(waylandState.dmabuf->sendGetDefaultFeedback());
      if (!waylandState.dmabufFeedback) {
          backend->log(AQ_LOG_ERROR, "initDmabuf: failed to get default feedback");
-@@ -469,7 +535,8 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
+@@ -469,7 +549,8 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
          }
  
          backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: opened node {} with fd {}", drmState.nodeName, drmState.fd));
