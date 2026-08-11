@@ -41,7 +41,7 @@ scale or transform.
  2 files changed, 50 insertions(+), 4 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 29dfc9a..28d77b3 100644
+index 63b9ab5..4088d02 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
 @@ -66,6 +66,10 @@ namespace Aquamarine {
@@ -54,12 +54,12 @@ index 29dfc9a..28d77b3 100644
 +            Hyprutils::Math::CRegion missedDamage;
          };
  
-         Hyprutils::Memory::CWeakPointer<CWaylandBackend>  backend;
+         // What presentSHM managed to do with a frame. Most ways a copy can fail say
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 5a963ff..20c5e10 100644
+index 9e39833..93a7dd6 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -989,6 +989,8 @@ bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32
+@@ -1009,6 +1009,8 @@ bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32
          slot.buffer->setRelease([this, i](CCWlBuffer* r) { shmState.slots.at(i).busy = false; });
          slot.data = shmState.data + (i * SLOTLEN);
          slot.busy = false;
@@ -67,8 +67,8 @@ index 5a963ff..20c5e10 100644
 +        slot.missedDamage = CRegion{0., 0., size.x, size.y};
      }
  
-     shmState.lastSlot     = SHM_SLOTS - 1;
-@@ -1063,6 +1065,17 @@ bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D&
+     shmState.lastSlot       = SHM_SLOTS - 1;
+@@ -1093,6 +1095,17 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
      const size_t WIDTH  = (size_t)size.x;
      const size_t HEIGHT = (size_t)size.y;
  
@@ -85,9 +85,9 @@ index 5a963ff..20c5e10 100644
 +
      auto [src, srcFormat, srcLen] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
  
-     if (!src || !srcLen) {
-@@ -1083,16 +1096,45 @@ bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D&
-         return false;
+     // gbm_bo_map() can fail per frame and says nothing about the next one — on WSL's d3d12
+@@ -1128,16 +1141,45 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+         return eSHMPresent::SHM_PRESENT_SKIP;
      }
  
 -    for (size_t y = 0; y < HEIGHT; ++y) {
@@ -134,5 +134,5 @@ index 5a963ff..20c5e10 100644
 +            waylandState.surface->sendDamage(rect.x1, rect.y1, rect.x2 - rect.x1, rect.y2 - rect.y1);
 +    });
  
-     return true;
+     return eSHMPresent::SHM_PRESENT_OK;
  }

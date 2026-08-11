@@ -48,12 +48,12 @@ and it hasn't run, so fall back to AQ_DRM_DEVICES.
 AQ_FORCE_SHM=1 takes this path even where dmabuf works. Without it the code
 is only reachable on a host you probably don't have in front of you.
 ---
- include/aquamarine/backend/Wayland.hpp |  39 +++-
- src/backend/Wayland.cpp                | 288 +++++++++++++++++++++++--
- 2 files changed, 312 insertions(+), 15 deletions(-)
+ include/aquamarine/backend/Wayland.hpp |  55 ++++-
+ src/backend/Wayland.cpp                | 324 ++++++++++++++++++++++++-
+ 2 files changed, 364 insertions(+), 15 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 424bcc9..8806496 100644
+index 424bcc9..956c162 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
 @@ -6,10 +6,12 @@
@@ -69,7 +69,7 @@ index 424bcc9..8806496 100644
  #include <tuple>
  
  namespace Aquamarine {
-@@ -59,16 +61,28 @@ namespace Aquamarine {
+@@ -59,16 +61,40 @@ namespace Aquamarine {
        private:
          CWaylandOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_);
  
@@ -80,11 +80,23 @@ index 424bcc9..8806496 100644
 +            bool                                          busy = false;   // attached, no wl_buffer.release yet
 +        };
 +
++        // What presentSHM managed to do with a frame. Most ways a copy can fail say
++        // nothing about whether the next one will work — a mapping that didn't come back,
++        // a host still holding every slot — and those must not take the commit down with
++        // them: the wl_surface.frame request rides on that commit, and nothing re-arms it
++        // once the loop stops. Only a configuration that cannot produce a frame at all is
++        // FATAL. See commit().
++        enum class eSHMPresent : uint8_t {
++            SHM_PRESENT_OK = 0, // attached and damaged, commit normally
++            SHM_PRESENT_SKIP,   // no buffer this frame, but still commit to keep the loop turning
++            SHM_PRESENT_FATAL,  // cannot present at all, reject the state
++        };
++
          Hyprutils::Memory::CWeakPointer<CWaylandBackend>  backend;
  
          Hyprutils::Memory::CSharedPointer<CWaylandBuffer> wlBufferFromBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
  
-+        bool                                              presentSHM(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& size, uint32_t format);
++        eSHMPresent                                       presentSHM(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& size, uint32_t format);
 +        bool                                              reconfigureSHMPool(const Hyprutils::Math::Vector2D& size, uint32_t format);
 +        void                                              destroySHMPool();
 +        SSHMSlot*                                         acquireSHMSlot();
@@ -100,7 +112,7 @@ index 424bcc9..8806496 100644
          Hyprutils::Memory::CSharedPointer<std::function<void(void)>> frameIdle;
  
          struct {
-@@ -90,6 +104,23 @@ namespace Aquamarine {
+@@ -90,6 +116,27 @@ namespace Aquamarine {
              Hyprutils::Memory::CSharedPointer<CCWlCallback>  frameCallback;
          } waylandState;
  
@@ -118,13 +130,17 @@ index 424bcc9..8806496 100644
 +            uint32_t                                       format = DRM_FORMAT_INVALID;
 +            std::array<SSHMSlot, SHM_SLOTS>                slots;
 +            size_t                                         lastSlot     = 0;
-+            bool                                           warnedNoFree = false;
++            // Both one-shot, cleared on every pool rebuild: a failure that persists does
++            // so once per frame, and an ERROR per frame at display rate buries the log it
++            // is trying to leave behind.
++            bool                                           warnedNoFree   = false;
++            bool                                           warnedCopyFail = false;
 +        } shmState;
 +
          friend class CWaylandBackend;
          friend class CWaylandPointer;
      };
-@@ -165,6 +196,10 @@ namespace Aquamarine {
+@@ -165,6 +212,10 @@ namespace Aquamarine {
          // state
          size_t lastOutputID = 0;
  
@@ -136,7 +152,7 @@ index 424bcc9..8806496 100644
          std::vector<SDRMFormat> dmabufFormats;
  
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 69e00b4..23f169f 100644
+index 69e00b4..893299c 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -61,6 +61,25 @@ wl_shm_format shmFormatFromDRM(uint32_t drmFormat) {
@@ -238,7 +254,7 @@ index 69e00b4..23f169f 100644
      if (waylandState.xdgToplevel)
          waylandState.xdgToplevel->sendDestroy();
      if (waylandState.xdgSurface)
-@@ -744,20 +795,27 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -744,20 +795,38 @@ bool Aquamarine::CWaylandOutput::commit() {
          return true;
      }
  
@@ -246,7 +262,18 @@ index 69e00b4..23f169f 100644
 +    if (backend->shmMode) {
 +        // No dmabuf to hand over: copy the rendered pixels into a wl_shm buffer instead.
 +        // presentSHM does its own attach + damage, since only it knows what it copied.
-+        if (!presentSHM(state->internalState.buffer, pixelSize, format))
++        //
++        // A frame it could not copy must NOT abort this function. Everything below —
++        // the wl_surface.frame request and the commit that arms it — is what keeps the
++        // host answering wl_callback.done, and the frame loop turns on nothing else.
++        // Returning false here instead strands the output for good: the consumer rolls
++        // the pending state back and re-damages everything, after which its own damage
++        // tracking sees no change against that full region and never schedules another
++        // frame. So a skipped frame commits without a buffer and the surface keeps
++        // showing what it already has — one dropped frame against a dead output.
++        const auto PRESENTED = presentSHM(state->internalState.buffer, pixelSize, format);
++
++        if (PRESENTED == eSHMPresent::SHM_PRESENT_FATAL)
 +            return false;
 +    } else {
 +        auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
@@ -276,7 +303,7 @@ index 69e00b4..23f169f 100644
  
      // Register the next wl_surface.frame callback as part of this commit's pending state,
      // but only if one isn't already pending. A consumer that commits twice in quick
-@@ -814,6 +872,203 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
+@@ -814,6 +883,228 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
      return wlBuffer;
  }
  
@@ -371,8 +398,9 @@ index 69e00b4..23f169f 100644
 +        slot.busy = false;
 +    }
 +
-+    shmState.lastSlot     = SHM_SLOTS - 1;
-+    shmState.warnedNoFree = false;
++    shmState.lastSlot       = SHM_SLOTS - 1;
++    shmState.warnedNoFree   = false;
++    shmState.warnedCopyFail = false;
 +
 +    backend->backend->log(AQ_LOG_DEBUG,
 +                          std::format("Output {}: wl_shm pool: {} slots of {} {} at stride {} ({} bytes)", name, SHM_SLOTS, size, fourccToName(format), STRIDE, POOLLEN));
@@ -399,45 +427,54 @@ index 69e00b4..23f169f 100644
 +    if (auto* slot = pick())
 +        return slot;
 +
-+    // Releases arrive as wl_buffer.release events, so before concluding the host is
-+    // holding everything, let anything already queued on the wire land.
-+    wl_display_flush(backend->waylandState.display);
-+    wl_display_dispatch_pending(backend->waylandState.display);
-+
-+    if (auto* slot = pick())
-+        return slot;
-+
-+    // Shouldn't happen: commits are gated on the frame callback, which a host only sends
-+    // after it has finished with the buffers behind it. If it does, painting over a buffer
-+    // the host is still reading can tear one frame, whereas refusing to present stops the
-+    // frame loop dead — take the tear.
++    // Nothing free. Deliberately no wl_display_dispatch_pending() here to go looking for
++    // releases that might already be queued: this runs underneath commit(), which the
++    // consumer calls from its render path, and dispatching from here can deliver an
++    // xdg_surface.configure whose handler renders and commits straight back into
++    // presentSHM. That re-entrant call reaches reconfigureSHMPool, which munmaps the pool
++    // out from under the slot pointer the outer call is about to write through. The call
++    // bought little anyway — it only drains events already queued in memory, which
++    // dispatchEvents() has just done, and it never reads the socket.
++    //
++    // Shouldn't happen regardless: commits are gated on the frame callback, which a host
++    // only sends once it is done with the buffers behind it. Returning nullptr costs this
++    // one frame, and commit() still commits (bufferless) so the callback keeps coming.
 +    if (!shmState.warnedNoFree) {
-+        backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: host holds every wl_shm slot, reusing one (frames may tear)", name));
++        backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: host holds every wl_shm slot, skipping a frame", name));
 +        shmState.warnedNoFree = true;
 +    }
 +
-+    shmState.lastSlot = (shmState.lastSlot + 1) % SHM_SLOTS;
-+    auto& slot        = shmState.slots.at(shmState.lastSlot);
-+
-+    return slot.buffer ? &slot : nullptr;
++    return nullptr;
 +}
 +
 +// Copy the frame the consumer just rendered out of its GBM bo and into a wl_shm buffer,
 +// then attach that to the host surface. Used when the host offers no dmabuf to import.
-+bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D& size, uint32_t format) {
++Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D& size, uint32_t format) {
 +    const size_t BPP = shmBytesPerPixel(format);
 +    if (!BPP) {
 +        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: shm presentation cannot handle format {}", name, fourccToName(format)));
-+        return false;
++        return eSHMPresent::SHM_PRESENT_FATAL;
 +    }
 +
 +    if (!reconfigureSHMPool(size, format))
-+        return false;
++        return eSHMPresent::SHM_PRESENT_FATAL;
 +
++    // acquireSHMSlot logs its own (one-shot) warning when it comes back empty.
 +    auto* slot = acquireSHMSlot();
-+    if (!slot) {
-+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: no wl_shm slot to present into", name));
-+        return false;
++    if (!slot)
++        return eSHMPresent::SHM_PRESENT_SKIP;
++
++    // The pool was just reconfigured to `size`, so a buffer of any other size means the
++    // consumer handed us a frame from a swapchain generation that no longer matches the
++    // mode. Copying it would read the wrong number of rows at the wrong pitch. Bail for
++    // this frame rather than for good: mid-resize is exactly when this can happen, and
++    // the next frame will carry the right one.
++    if (buffer->size != size) {
++        if (!shmState.warnedCopyFail) {
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: rendered buffer is {} but the mode is {}, skipping the copy", name, buffer->size, size));
++            shmState.warnedCopyFail = true;
++        }
++        return eSHMPresent::SHM_PRESENT_SKIP;
 +    }
 +
 +    const size_t WIDTH  = (size_t)size.x;
@@ -445,22 +482,37 @@ index 69e00b4..23f169f 100644
 +
 +    auto [src, srcFormat, srcLen] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
 +
++    // gbm_bo_map() can fail per frame and says nothing about the next one — on WSL's d3d12
++    // it is the single most failure-prone thing this path does. Skip the frame, keep the
++    // loop.
 +    if (!src || !srcLen) {
-+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to map the rendered buffer for shm presentation", name));
++        if (!shmState.warnedCopyFail) {
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to map the rendered buffer for shm presentation, skipping the copy", name));
++            shmState.warnedCopyFail = true;
++        }
 +        buffer->endDataPtr();
-+        return false;
++        return eSHMPresent::SHM_PRESENT_SKIP;
 +    }
 +
-+    // THE stride: the one gbm_bo_map() reported, which beginDataPtr folds into its length
-+    // as mapStride * height. Not the dmabuf attribute stride — WSL's d3d12 backend
-+    // linearises into a staging copy with a pitch of its own, and copying rows at the
-+    // attribute stride against that mapping skews the whole image diagonally.
-+    const size_t SRCSTRIDE = srcLen / HEIGHT;
++    // THE stride: the one gbm_bo_map() reported. Not the dmabuf attribute stride — WSL's
++    // d3d12 backend linearises into a staging copy with a pitch of its own, and copying
++    // rows at the attribute stride against that mapping skews the whole image diagonally.
++    //
++    // beginDataPtr hands the mapping back only as a length, folded up as
++    // mapStride * the BUFFER's own height, so the division that recovers it has to use
++    // that same height to be exact. Dividing by the mode's height instead would agree
++    // only as long as a third file keeps the two numbers equal, and where they drifted
++    // apart the result would not be an error — it would be a silently skewed image, on
++    // the one host nobody can attach a debugger to. The equality is checked above.
++    const size_t SRCSTRIDE = srcLen / (size_t)buffer->size.y;
 +
 +    if (SRCSTRIDE < WIDTH * BPP) {
-+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: mapped stride {} is too small for {} pixels of {}", name, SRCSTRIDE, WIDTH, fourccToName(format)));
++        if (!shmState.warnedCopyFail) {
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: mapped stride {} is too small for {} pixels of {}", name, SRCSTRIDE, WIDTH, fourccToName(format)));
++            shmState.warnedCopyFail = true;
++        }
 +        buffer->endDataPtr();
-+        return false;
++        return eSHMPresent::SHM_PRESENT_SKIP;
 +    }
 +
 +    for (size_t y = 0; y < HEIGHT; ++y) {
@@ -474,13 +526,13 @@ index 69e00b4..23f169f 100644
 +    waylandState.surface->sendAttach(slot->buffer.get(), 0, 0);
 +    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
 +
-+    return true;
++    return eSHMPresent::SHM_PRESENT_OK;
 +}
 +
  void Aquamarine::CWaylandOutput::onFrameDone() {
      // Mirrors DRM's handlePF: settle scheduler state, emit present, then emit frame
      // via the scheduler signal. The loop self-limits — if the consumer doesn't
-@@ -942,6 +1197,13 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+@@ -942,6 +1233,13 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
  }
  
  Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {

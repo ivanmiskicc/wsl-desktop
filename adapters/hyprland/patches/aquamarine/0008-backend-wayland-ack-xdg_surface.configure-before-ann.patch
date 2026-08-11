@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 09:59:11 +0200
-Subject: [PATCH 08/10] backend/wayland: ack the first xdg_surface.configure
- before attaching
+Subject: [PATCH 08/10] backend/wayland: ack xdg_surface.configure before
+ announcing a size
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -22,23 +22,32 @@ queue behind us. Two frames later the host tore the connection down.
 
 xdg_surface.configure is the event that terminates a configure sequence, and
 it is where the serial to ack lives. Have the role configure record the size
-and stop there, and let the xdg_surface handler ack and then announce. The
-consumer still sees events.state and its first frame synchronously, in the
-configure's own dispatch cycle, so nothing races the first commit — but now
-the ack is already on the wire ahead of the attach.
+into configuredSize, mark it dirty, and stop there; let the xdg_surface
+handler ack and only then announce. The consumer still sees events.state and
+its first frame synchronously, in the configure's own dispatch cycle, so
+nothing races the first commit — but now the ack is already on the wire
+ahead of the attach.
 
-Only the first configure defers; once the surface is configured, resizes
-announce straight from the role event as before.
+The deferral is unconditional, not just for the first configure. Committing
+in response to an unacked configure is a protocol violation every time it
+happens, and the consumer's reaction to a resize is the same synchronous
+render and commit as its reaction to the first configure. A host that only
+ever configures once cannot show the difference; a resizable window can.
+
+Deferring unconditionally also closes a smaller hole: a host that opens with
+an xdg_surface.configure and no role configure at all used to be announced
+at configuredSize's default 0x0. It now gets the same hardcoded 1280x720
+fallback the role handler applies to a 0x0 configure.
 ---
- include/aquamarine/backend/Wayland.hpp |  6 ++++
- src/backend/Wayland.cpp                | 40 ++++++++++++++++++++++----
- 2 files changed, 40 insertions(+), 6 deletions(-)
+ include/aquamarine/backend/Wayland.hpp |  9 +++++
+ src/backend/Wayland.cpp                | 49 ++++++++++++++++++++++----
+ 2 files changed, 52 insertions(+), 6 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 8806496..29dfc9a 100644
+index 956c162..63b9ab5 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
-@@ -77,6 +77,7 @@ namespace Aquamarine {
+@@ -89,6 +89,7 @@ namespace Aquamarine {
          void                                              destroySHMPool();
          SSHMSlot*                                         acquireSHMSlot();
  
@@ -46,43 +55,57 @@ index 8806496..29dfc9a 100644
          void                                              onFrameDone();
          void                                              onEnter(Hyprutils::Memory::CSharedPointer<CCWlPointer> pointer, uint32_t serial);
  
-@@ -102,6 +103,11 @@ namespace Aquamarine {
+@@ -114,6 +115,14 @@ namespace Aquamarine {
              Hyprutils::Memory::CSharedPointer<CCXdgSurface>  xdgSurface;
              Hyprutils::Memory::CSharedPointer<CCXdgToplevel> xdgToplevel;
              Hyprutils::Memory::CSharedPointer<CCWlCallback>  frameCallback;
 +            // Set once the first xdg_surface.configure has been acked; until then the
 +            // surface may not be given a buffer. configuredSize carries the size from the
-+            // role configure that precedes it.
++            // role configure that precedes it, and sizeDirty says that size has not been
++            // handed to the consumer yet — every announcement waits for the ack, not just
++            // the first. See the configure handlers.
 +            bool                      configured = false;
++            bool                      sizeDirty  = false;
 +            Hyprutils::Math::Vector2D configuredSize;
          } waylandState;
  
          // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 23f169f..2d96c21 100644
+index 893299c..9883adb 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -667,6 +667,19 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -666,7 +666,30 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+ 
      waylandState.xdgSurface->setConfigure([this](CCXdgSurface* r, uint32_t serial) {
          backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure surface with {}", name, serial));
++
++        // PROTOCOL: this event terminates a configure sequence, and acking it is what makes
++        // the pending role state current. The ack has to go out before anything the
++        // consumer does in response: announceConfiguredSize() below renders and commits
++        // synchronously, and xdg-shell forbids attaching or committing in response to a
++        // configure that has not been acked yet.
          r->sendAckConfigure(serial);
 +
-+        if (waylandState.configured)
-+            return;
++        // A host is supposed to send the role configure first, but one that opens with a
++        // bare xdg_surface.configure would otherwise leave configuredSize at 0x0, which is
++        // not a mode anything can render into. Same default the toplevel handler applies.
++        if (!waylandState.configured && !waylandState.sizeDirty) {
++            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configured with no toplevel size, using default hardcoded 1280x720", name));
++            waylandState.configuredSize = {1280, 720};
++            waylandState.sizeDirty      = true;
++        }
 +
 +        waylandState.configured = true;
 +
-+        // xdg-shell only allows a buffer on the surface once the first
-+        // xdg_surface.configure has been acked, and this event is the one that terminates
-+        // a configure sequence — the role configure before it has already left the size in
-+        // configuredSize. Announcing the mode from here rather than from there means the
-+        // consumer's first render and first commit land after the ack has gone out, in the
-+        // same dispatch cycle it would have used anyway.
++        if (!waylandState.sizeDirty)
++            return;
++
++        waylandState.sizeDirty = false;
 +        announceConfiguredSize();
      });
  
      waylandState.xdgToplevel = makeShared<CCXdgToplevel>(waylandState.xdgSurface->sendGetToplevel());
-@@ -686,12 +699,17 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -686,12 +709,16 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
              w = 1280;
              h = 720;
          }
@@ -95,18 +118,17 @@ index 23f169f..2d96c21 100644
 +
 +        waylandState.configuredSize = {w, h};
 +
-+        // Role configures are only half of a configure sequence; the xdg_surface.configure
-+        // that closes it carries the serial to ack. Before the first ack the surface may
-+        // not be given a buffer, so leave the announcement to that handler. Later resizes
-+        // arrive on an already-configured surface and go straight through.
-+        if (!waylandState.configured)
-+            return;
-+
-+        announceConfiguredSize();
++        // Record only. A role configure is half of a configure sequence; the
++        // xdg_surface.configure that closes it carries the serial to ack, and the
++        // consumer's reaction to a new size IS a synchronous render and commit. Announcing
++        // from here would therefore commit before the ack — a protocol violation on EVERY
++        // resize, not just the first one. The rig configures exactly once so it cannot show
++        // this, but a WSLg RDP window is resizable. Defer unconditionally.
++        waylandState.sizeDirty = true;
      });
  
      waylandState.xdgToplevel->setClose([this](CCXdgToplevel* r) { destroy(); });
-@@ -725,6 +743,16 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+@@ -725,6 +752,16 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
          waylandState.surface->sendDestroy();
  }
  

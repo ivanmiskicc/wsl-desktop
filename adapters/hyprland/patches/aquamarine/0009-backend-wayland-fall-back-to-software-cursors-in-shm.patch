@@ -31,10 +31,10 @@ separate change.
  1 file changed, 10 insertions(+)
 
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 2d96c21..5a963ff 100644
+index 9883adb..9e39833 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -1165,6 +1165,16 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1210,6 +1210,16 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
  
          close(fd);
      } else if (auto attrs = buffer->dmabuf(); attrs.success) {
