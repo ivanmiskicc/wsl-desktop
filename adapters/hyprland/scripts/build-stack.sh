@@ -159,12 +159,38 @@ ensure_hyprland_submodules() {
   local name="$1"
   [[ "${name}" == "Hyprland" ]] || return 0
   local src="${SRC_DIR}/${name}"
-  git -C "${src}" submodule update --init -- subprojects/udis86
+  if ! git -C "${src}" submodule update --init -- subprojects/udis86; then
+    err "${name}: git submodule update --init subprojects/udis86 failed"
+    exit 1
+  fi
+}
+
+# in_progress_am <src_dir> — true if <src_dir> has a `git am` session left
+# unresolved (its .git/rebase-apply dir still exists — the same state
+# directory `git rebase`'s apply backend uses, but only `git am` is ever
+# run by this script). Resolved via `git rev-parse --git-dir` rather than
+# assuming "<src>/.git" so it also works if <src> is ever a linked
+# worktree, where .git is a file, not a directory.
+in_progress_am() {
+  local src="$1" gitdir
+  gitdir="$(git -C "${src}" rev-parse --git-dir 2>/dev/null)" || return 1
+  [[ "${gitdir}" == /* ]] || gitdir="${src}/${gitdir}"
+  [[ -d "${gitdir}/rebase-apply" ]]
 }
 
 # ensure_patched_checkout <name> — no-op unless <name> is aquamarine or
 # Hyprland. See this script's header comment and global-constraints.md's
-# patch artifact policy for the full workflow.
+# patch artifact policy for the full workflow. Every git call here is
+# guarded like cmake_build/meson_build_project's build steps: a failure
+# names the project and stops the script. A failed `git am` additionally
+# runs `git am --abort` before exiting, so the checkout is never left
+# mid-am (which would otherwise let the *next* invocation's
+# has_wsl_desktop_branch check mistake the conflicted tree for a normal
+# iteration-mode checkout and hand it straight to cmake_build) — and as a
+# second line of defense, an unresolved mid-am state found on entry (e.g.
+# from a manually interrupted `git am`, or the abort above itself failing)
+# is treated as a hard error rather than silently falling into iteration
+# mode.
 ensure_patched_checkout() {
   local name="$1"
   is_patched_project "${name}" || return 0
@@ -178,14 +204,23 @@ ensure_patched_checkout() {
   while IFS= read -r p; do [[ -n "${p}" ]] && patches+=("${p}"); done < <(patch_files_for "${pdir}")
 
   if [[ "${FRESH}" -eq 1 ]]; then
+    if in_progress_am "${src}"; then
+      log "${name}: --fresh, aborting an in-progress git am first"
+      git -C "${src}" am --abort || { err "${name}: git am --abort failed"; exit 1; }
+    fi
     if has_wsl_desktop_branch "${src}"; then
       log "${name}: --fresh, dropping existing wsl-desktop branch"
-      git -C "${src}" checkout --quiet "${tag}"
-      git -C "${src}" branch -D wsl-desktop >&2
+      git -C "${src}" checkout --quiet "${tag}" || { err "${name}: git checkout ${tag} failed"; exit 1; }
+      git -C "${src}" branch -D wsl-desktop >&2 || { err "${name}: git branch -D wsl-desktop failed"; exit 1; }
     else
       log "${name}: --fresh, re-checking out pinned tag ${tag}"
-      git -C "${src}" checkout --quiet "${tag}"
+      git -C "${src}" checkout --quiet "${tag}" || { err "${name}: git checkout ${tag} failed"; exit 1; }
     fi
+  fi
+
+  if in_progress_am "${src}"; then
+    err "${name}: checkout at ${src} has an unresolved git am (a previous patch application failed and was never aborted) — rerun with --fresh to reset it, or resolve manually"
+    exit 1
   fi
 
   if has_wsl_desktop_branch "${src}"; then
@@ -195,13 +230,21 @@ ensure_patched_checkout() {
 
   if [[ "${#patches[@]}" -eq 0 ]]; then
     log "${name}: no patches in ${pdir}, building pinned tag ${tag} as-is"
-    git -C "${src}" checkout --quiet "${tag}"
+    git -C "${src}" checkout --quiet "${tag}" || { err "${name}: git checkout ${tag} failed"; exit 1; }
     return 0
   fi
 
   log "${name}: applying ${#patches[@]} patch(es) onto a fresh wsl-desktop branch from ${tag}"
-  git -C "${src}" checkout --quiet -B wsl-desktop "${tag}"
-  git -C "${src}" am --quiet "${patches[@]}"
+  git -C "${src}" checkout --quiet -B wsl-desktop "${tag}" || { err "${name}: git checkout -B wsl-desktop failed"; exit 1; }
+  if ! git -C "${src}" am --quiet "${patches[@]}"; then
+    err "${name}: git am failed applying patches from ${pdir}"
+    if git -C "${src}" am --abort; then
+      err "${name}: aborted the failed git am — checkout is back at ${tag} on branch wsl-desktop"
+    else
+      err "${name}: git am --abort also failed — checkout at ${src} may be left mid-am, resolve manually"
+    fi
+    exit 1
+  fi
 }
 
 # ---------------------------------------------------------------------------
