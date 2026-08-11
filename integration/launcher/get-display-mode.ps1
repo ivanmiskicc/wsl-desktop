@@ -30,8 +30,9 @@
     dev environment): `pwsh -NoProfile -Command` with a
     System.Management.Automation.Language.Parser::ParseFile check. The
     Add-Type/P-Invoke bodies cannot be exercised there (no user32.dll on
-    Linux) — that is expected, and documented in
-    .superpowers/sdd/2026-08-10-hyprland-wslg-v0.1/task-13-report.md.
+    Linux) — that is expected. Behavioral verification is a
+    manual pass on a real Windows PC; docs/verification.md §6 lists it
+    with everything else that needs one.
 #>
 
 Set-StrictMode -Version Latest

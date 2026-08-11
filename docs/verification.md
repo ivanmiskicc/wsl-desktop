@@ -3,8 +3,8 @@
 This is the plan's Step 4 deliverable: a table of what `tools/parity-rig/e2e.sh`
 checks with the actual measured numbers from a full green run on this machine,
 the unpatched-vs-patched baseline comparison, and the precise list of what is
-NOT verifiable off real WSLg — pulled from every `CARRY-FORWARD`/`GOLDEN-DEVICE`
-note in `.superpowers/sdd/2026-08-10-hyprland-wslg-v0.1/progress.md`.
+NOT verifiable off real WSLg — collected from every task in
+`docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md` as it landed.
 
 Run it yourself: `tools/parity-rig/e2e.sh` (no arguments, no sudo, ~1 minute).
 It never touches the real `wayland-1` desktop session. Every number below is
@@ -227,8 +227,8 @@ don't have.
 
 ## 8. Fix round 1 (2 Important + 2 confirmed minor)
 
-All four verified directly against the code before implementing (per
-`superpowers:receiving-code-review`), not implemented on trust — one of the
+All four verified directly against the code before implementing, not
+implemented on trust — one of the
 review's own suggested implementations (below) turned out not to work as
 stated once tested live, and was replaced with one that does.
 

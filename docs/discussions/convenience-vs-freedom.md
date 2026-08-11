@@ -1,6 +1,6 @@
 # Open discussion: convenience vs. freedom in what we ship
 
-Status: OPEN — to be settled by the author with Linux-community input before packaging (COPR/AUR/winget/rootfs). Nothing here is decided; v0.1 development proceeds independently. Until settled, v0.1 simply documents what each component touches and how to remove it, and defaults nothing to resident.
+Status: PARTLY SETTLED — three positions below are decided by the author and not up for negotiation; the rest is still open, to be settled with Linux-community input before packaging (COPR/AUR/winget/rootfs). Until then, v0.1 documents what each component touches and how to remove it, and defaults nothing to resident.
 
 ## The tension
 
@@ -11,6 +11,39 @@ and minimal resident machinery. The two trust-critical components:
 - **super-router.ps1** — a global Windows keyboard hook (WH_KEYBOARD_LL), resident.
 - **clipboard-watch.ps1 / clipboard-bridge** — resident watchers that see every
   clipboard change (passwords included), and rewrite the Windows clipboard for snips.
+
+## Decided positions (author, 2026-08-11) — not open questions
+
+These three are settled. They constrain the answers to everything in the
+next section rather than being answered by it.
+
+**1. The patch/package rung is first-class forever, and our packages never
+change an existing WSL setup.** Building the stack yourself from this repo
+is not a second-class path that exists until packaging lands — it stays
+supported and documented at full quality permanently. Correspondingly, a
+package (COPR, AUR, anything later) installs into its own prefix and
+touches nothing that was already on the machine: no replacing a
+distro-provided Hyprland, no rewriting an existing config, no enabling
+anything. Everything opt-in stays opt-in when it arrives in package form.
+Someone who already has a working WSL setup must be able to install ours
+and have their setup behave exactly as before until they choose otherwise.
+
+**2. The distribution plan must cover a "2-in-1" bootstrap for machines
+with no WSL at all.** Today's install path assumes a working WSL2 distro
+already exists. It should also be possible to go from a bare Windows
+machine to a running desktop: enable the subsystem (`wsl --install`), then
+install the prepared rootfs (`wsl --install --from-file`) — plausibly as
+one `.ps1` doing both halves. This is a requirement on the distribution
+research and design, not a v0.1 deliverable.
+
+**3. Deliberate under-convenience at launch.** Automation is reserved for
+load-bearing machinery — the things that are hard, that we learned the
+hard way, or that the desktop cannot function without. Matters of taste
+(cursor themes, scaling preferences, monitor overrides) ship as
+instructions in this repo, not as scripts that make the choice for you.
+Erring toward too little automation is the intended failure mode: it is
+easy to add a convenience later once people ask for it, and very hard to
+take one back from users who have come to depend on its side effects.
 
 ## Questions to settle
 

@@ -36,7 +36,7 @@
 .NOTES
     Syntax-only verified in this repo (no Windows box available in this
     dev environment) — see get-display-mode.ps1's .NOTES for how, and
-    task-13-report.md for the pwsh parse output.
+    docs/verification.md §6 for what that leaves for the golden device.
 #>
 
 Set-StrictMode -Version Latest

@@ -7,8 +7,8 @@ set -euo pipefail
 # that symlink first, and this launcher must never live anywhere Hyprland's
 # own install could shadow it).
 #
-# Implements, in order, exactly the 9 steps in
-# .superpowers/sdd/2026-08-10-hyprland-wslg-v0.1/task-13-brief.md:
+# Implements, in order, exactly the 9 steps Task 13 of
+# docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md specifies:
 #   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
 #   2. modprobe vgem if /dev/dri/card0 is missing (sudo -n, never prompts)
 #   3. replace a symlinked /tmp/.X11-unix with a real 1777 dir + bind-mount
@@ -332,7 +332,7 @@ find_libaquamarine() {
 # runtime log level. PROBE, don't assume: only report hardware-cursor
 # support if the marker is actually there.
 #
-# Trap (task-13-brief.md): `strings ... | grep -q` SIGPIPEs under
+# Trap (the plan's, for this step): `strings ... | grep -q` SIGPIPEs under
 # pipefail once grep exits at its first match, and that SIGPIPE reads as
 # failure here. `grep -c` always drains its input (it has to, to count
 # every match), so the pipe is never closed early.
