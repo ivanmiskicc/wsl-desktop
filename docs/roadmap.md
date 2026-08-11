@@ -15,8 +15,8 @@ with the community, not something dropped.
 ## Adapters
 
 1. **aquamarine/Hyprland** — this plan (v0.1).
-2. **wlroots** (Sway, river, Wayfire, labwc) — first after Hyprland; wlroots already has a nested backend built in, so this needs only the integration layer, not compositor patches.
-3. **Mutter/GNOME** — nested.
+2. **wlroots** (Sway, river, Wayfire, labwc) — first after Hyprland; **in progress** (`adapters/wlroots/`). wlroots already has a nested backend built in, so v1 (CPU/pixman, Sway) needs only the integration layer, zero compositor patches; a v2 GPU-accelerated series is scoped separately. See `adapters/wlroots/README.md` and `docs/research/research-wlroots-adapter.md`.
+3. **Mutter/GNOME** — not nested: Mutter has never had a wlroots-style Wayland-client nested backend, and the X11-nested mode it once had is being removed upstream. The real path is a headless native backend plus `gnome-remote-desktop`, reached directly over RDP from the Windows client — bypassing WSLg's Weston pipeline entirely rather than nesting inside it. See `docs/research/research-mutter-adapter.md`.
 4. **KWin/Plasma** — nested.
 5. **Smithay** (niri, COSMIC) — winit backend.
 6. **XWayland-as-Xorg shim.**

@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # hyprland — the wsl-desktop launcher. Installed by users to ~/.local/bin
-# (docs/traps.md #1: Hyprland's own `ninja install` writes an sbin
-# `hyprland` symlink, and `cp` ONTO a symlink overwrites its TARGET — `rm`
-# that symlink first, and this launcher must never live anywhere Hyprland's
-# own install could shadow it).
+# (docs/traps.md #1: Hyprland's `cmake --install` step writes a lowercase
+# `bin/hyprland` symlink next to the real `bin/Hyprland`, and `cp` ONTO a
+# symlink overwrites its TARGET — `rm` that symlink first, and this
+# launcher must never live anywhere Hyprland's own install could shadow it).
 #
 # Implements, in order, exactly the 9 steps Task 13 of
 # docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md specifies:
