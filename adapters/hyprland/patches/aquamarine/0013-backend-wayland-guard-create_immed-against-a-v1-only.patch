@@ -39,7 +39,7 @@ fallback for a host nobody has observed advertising dmabuf v1.
  1 file changed, 48 insertions(+)
 
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index e612e49..7008548 100644
+index 80a40ca..07be6d6 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -454,6 +454,22 @@ int Aquamarine::CWaylandBackend::openExplicitDRMDevice() {
@@ -65,7 +65,7 @@ index e612e49..7008548 100644
      if (BOUND_VERSION < 4) {
          // No feedback protocol below v4: get_default_feedback is a v4 request, calling it
          // here would be a protocol error. Formats (and, since v3, their modifiers) are
-@@ -1402,6 +1418,24 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1445,6 +1461,24 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
  
          auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
  
@@ -90,7 +90,7 @@ index e612e49..7008548 100644
          for (int i = 0; i < attrs.planes; ++i) {
              params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
          }
-@@ -1474,6 +1508,20 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
+@@ -1517,6 +1551,20 @@ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memor
          return;
      }
  

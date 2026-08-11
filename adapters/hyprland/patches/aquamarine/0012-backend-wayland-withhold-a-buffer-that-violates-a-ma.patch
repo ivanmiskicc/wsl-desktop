@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
-Date: Tue, 11 Aug 2026 12:46:39 +0200
+Date: Tue, 11 Aug 2026 13:11:02 +0200
 Subject: [PATCH 12/13] backend/wayland: withhold a buffer that violates a
  mandatory size
 MIME-Version: 1.0
@@ -12,11 +12,7 @@ WSLg: committing a buffer of any other size is a fatal protocol error
 4, not a recoverable warning. Parse the states array in
 xdg_toplevel.configure for XDG_TOPLEVEL_STATE_MAXIMIZED/FULLSCREEN,
 remember the size that goes with it, and withhold commit()'s buffer
-for as long as the pending state disagrees with it — reusing the same
-bufferless-commit-plus-frame-request shape the never-attach-before-
-first-configure path already relies on, so the loop keeps turning and
-the consumer gets another chance once its own render size catches up
-to what was already announced.
+for as long as the pending state disagrees with it.
 
 The withhold gate also covers !waylandState.configured directly,
 alongside the mandatory-size mismatch, rather than relying on the
@@ -27,34 +23,76 @@ without ever waiting on events.state, because CWaylandOutput::test()
 unconditionally returns true — verified against a live host, this
 reproduces the exact never-attach-before-configure violation the
 modes[0] constructor-timing fix (previous commit) closed through a
-different door. Enforcing it here, at the one place a buffer actually
-reaches wl_surface.attach, doesn't depend on which path the consumer
-took to get there.
+different door.
 
-The mismatch check compares the actual buffer being submitted
-(state->internalState.buffer->size), not the negotiated mode
-(pixelSize): the two can disagree for a frame or two mid-resize, and
-it's the buffer that becomes the wl_buffer.attach argument the host
-validates.
+The not-configured and mandatory-size-mismatch withholds are NOT
+symmetric, and are handled as two separate branches rather than one:
 
-A consumer whose own rule engine keeps re-asserting a size that
-disagrees with the host's mandatory one (e.g. a pinned exact-
-resolution config rule reapplied after adapting to the host) can
-withhold forever: nothing about a withheld commit prompts a fresh
-configure to break the tie. Bound the streak — after 30 consecutive
-mismatches (roughly half a second at a typical 60fps commit cadence)
-re-emit events.state to force the consumer back toward the host's
-size.
+- Not configured: does NOT fall into the shared frame-request tail.
+  Requesting wl_surface.frame on a surface that's never been
+  configured is host behavior xdg-shell leaves undefined; an
+  unanswered callback latches sched.frameInFlight() true forever,
+  jamming the loop silently even once a real configure arrives —
+  trading the old loud protocol-error crash for a silent hang.
+  Mirrors the constructor's own initial commit, which also requests
+  no frame. Nor is there a wl_surface.commit: the constructor's
+  initial bufferless commit already triggered the host's first
+  configure: there's no new pending state to flush before it arrives.
+
+- Mandatory-size mismatch: does fall into the shared frame-request
+  tail — reusing the bufferless-commit-plus-frame-request shape the
+  never-attach-before-first-configure path already relies on is safe
+  here because we're long past the first configure, so the host is
+  definitely answering wl_callback.done normally. The mismatch check
+  compares the actual submitted buffer
+  (state->internalState.buffer->size), not the negotiated mode
+  (pixelSize): the two can disagree for a frame or two mid-resize,
+  and it's the buffer that becomes the wl_buffer.attach argument the
+  host validates. A consumer whose own rule engine keeps re-asserting
+  a size that disagrees with the host's mandatory one (e.g. a pinned
+  exact-resolution config rule reapplied after adapting to the host)
+  can withhold forever otherwise: bound the streak at 30 consecutive
+  mismatches (roughly half a second at a typical 60fps commit
+  cadence) and re-announce events.state to force the consumer back
+  toward the host's size.
+
+  That re-announce is deferred to the backend's idle queue
+  (mandatoryRenudgeIdle, same mechanism frameIdle already uses)
+  rather than called synchronously from inside commit():
+  announceConfiguredSize() emits events.state and sched.frameReady,
+  and a consumer reacting to either by synchronously calling back
+  into commit() — verified against Hyprland, whose monitor state
+  listener does exactly this — would reenter this very function on
+  the same stack, mutating state/needsFrame/the scheduler out from
+  under the still-running outer call. Deferring to the idle queue
+  means the callback only ever runs from the consumer's own next
+  event-loop iteration, never inline with the commit() call that
+  queued it.
 ---
- include/aquamarine/backend/Wayland.hpp |  17 +++
- src/backend/Wayland.cpp                | 137 ++++++++++++++++++++-----
- 2 files changed, 128 insertions(+), 26 deletions(-)
+ include/aquamarine/backend/Wayland.hpp |  25 ++++
+ src/backend/Wayland.cpp                | 180 +++++++++++++++++++++----
+ 2 files changed, 179 insertions(+), 26 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
-index 2b30efe..1c26c6a 100644
+index 2b30efe..84a19aa 100644
 --- a/include/aquamarine/backend/Wayland.hpp
 +++ b/include/aquamarine/backend/Wayland.hpp
-@@ -128,6 +128,23 @@ namespace Aquamarine {
+@@ -103,6 +103,14 @@ namespace Aquamarine {
+         Hyprutils::Signal::CHyprSignalListener                       frameReadyListener;
+         Hyprutils::Memory::CSharedPointer<std::function<void(void)>> frameIdle;
+ 
++        // Same idle-queue mechanism as frameIdle, for the mandatory-size withhold streak's
++        // re-announce in commit(): calling announceConfiguredSize() synchronously from
++        // inside commit() risks a consumer reentering commit() on the same stack via
++        // events.state/sched.frameReady. Deferred here instead — fires from the consumer's
++        // own next event-loop iteration, never inline with the commit() call that queued it.
++        bool                                                          mandatoryRenudgePending = false;
++        Hyprutils::Memory::CSharedPointer<std::function<void(void)>>  mandatoryRenudgeIdle;
++
+         struct {
+             std::vector<std::pair<Hyprutils::Memory::CWeakPointer<IBuffer>, Hyprutils::Memory::CSharedPointer<CWaylandBuffer>>> buffers;
+         } backendState;
+@@ -128,6 +136,23 @@ namespace Aquamarine {
              bool                      configured = false;
              bool                      sizeDirty  = false;
              Hyprutils::Math::Vector2D configuredSize;
@@ -79,10 +117,26 @@ index 2b30efe..1c26c6a 100644
  
          // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 802bc2c..e612e49 100644
+index 802bc2c..80a40ca 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -708,6 +708,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -650,6 +650,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+         sched.frameReady.emit();
+     });
+ 
++    // See the field comment: fires outside commit()'s call stack, however many withhold
++    // streaks queued it (mandatoryRenudgePending collapses repeats into one pending call).
++    // Re-announcing a size the consumer already converged on by the time this runs is a
++    // harmless, idempotent no-op — events.state carries the same configuredSize either way.
++    mandatoryRenudgeIdle = makeShared<std::function<void(void)>>([this]() {
++        mandatoryRenudgePending = false;
++        announceConfiguredSize();
++    });
++
+     waylandState.surface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
+ 
+     if (!waylandState.surface->resource()) {
+@@ -708,6 +717,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
      waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
          backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
  
@@ -105,7 +159,7 @@ index 802bc2c..e612e49 100644
          // PROTOCOL: 0x0 means "you choose" — fall back to modes[0], never a hardcoded size.
          if (w == 0 || h == 0) {
              ensureDefaultMode();
-@@ -717,6 +733,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -717,6 +742,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
          }
  
          waylandState.configuredSize = {w, h};
@@ -116,7 +170,16 @@ index 802bc2c..e612e49 100644
  
          // The preferred mode has to track the host, not the other way round: a consumer
          // whose monitor rule pins an exact size (rather than "preferred") searches modes for
-@@ -867,37 +887,102 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -758,6 +787,8 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+     events.destroy.emit();
+     // frameIdle captures a raw this and may still be queued; pull it before we die.
+     backend->backend->removeIdleEvent(frameIdle);
++    // Same reasoning: mandatoryRenudgeIdle can still be queued from a withhold streak.
++    backend->backend->removeIdleEvent(mandatoryRenudgeIdle);
+     // Same reasoning for the shm slots' release listeners, which capture this too.
+     destroySHMPool();
+     if (waylandState.xdgToplevel)
+@@ -867,37 +898,134 @@ bool Aquamarine::CWaylandOutput::commit() {
          return true;
      }
  
@@ -159,45 +222,77 @@ index 802bc2c..e612e49 100644
 +    const bool NOT_CONFIGURED = !waylandState.configured;
 +    const bool SIZE_MISMATCH  = waylandState.mandatorySize && *waylandState.mandatorySize != state->internalState.buffer->size;
 +
-+    if (NOT_CONFIGURED || SIZE_MISMATCH) {
-+        // Everything below this whole if/else — the wl_surface.frame request and the
-+        // bufferless wl_surface.commit that arms it — still runs regardless of which branch
-+        // is taken, so the frame loop keeps turning and the consumer gets another chance
-+        // once it catches up (to a real configure, or to the mandatory size). Reuses the
-+        // same bufferless-commit shape the never-attach-before-first-configure path already
-+        // relies on; see the xdg_surface.configure handler.
-+        if (NOT_CONFIGURED) {
-+            if (!waylandState.warnedNotConfigured) {
-+                backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer before the first xdg_surface.configure, waiting for the host", name));
-+                waylandState.warnedNotConfigured = true;
-+            }
-+        } else {
-+            if (!waylandState.warnedMandatorySize) {
-+                backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer of {} against a mandatory size of {}, waiting for a matching commit", name,
-+                                                                   state->internalState.buffer->size, *waylandState.mandatorySize));
-+                waylandState.warnedMandatorySize = true;
-+            }
++    if (NOT_CONFIGURED) {
++        // Unlike the mandatory-size withhold below, this does NOT fall into the shared
++        // wl_surface.frame/wl_surface.commit tail. Requesting a frame callback on a surface
++        // that has never been configured is host behavior xdg-shell leaves undefined; if the
++        // host simply never answers it (plausible — WSLg killed the connection outright for
++        // the pre-round-1 premature-attach case, so a silent ignore here is at least as
++        // likely), sched.frameInFlight() latches true forever and the loop stays jammed even
++        // after a real configure arrives and tries to restart it — trading the old loud
++        // crash for a silent hang. Mirrors the constructor's own initial commit, which
++        // deliberately requests no frame either. Nor is there a wl_surface.commit here: the
++        // constructor's initial bufferless commit is what actually triggers the host's first
++        // configure, and a second one before that arrives has no new pending state to flush
++        // (no attach, no frame request) — it would be pure no-op wire traffic, repeated once
++        // per premature commit() call.
++        if (!waylandState.warnedNotConfigured) {
++            backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer before the first xdg_surface.configure, waiting for the host", name));
++            waylandState.warnedNotConfigured = true;
++        }
  
 -        if (!wlBuffer) {
 -            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
 -            return false;
-+            // A consumer whose own rule engine keeps re-asserting a size that disagrees
-+            // with the host's MANDATORY one (e.g. a pinned exact-resolution monitor rule
-+            // reapplied by Hyprland's ensureMonitorStatus() after the state listener had
-+            // already adapted to the host) can fight this forever: every commit mismatches,
-+            // so every commit is withheld, and a withheld commit changes nothing the host
-+            // would react to with a fresh configure — nothing ever forces a resolution.
-+            // Re-announcing periodically breaks the tie by re-emitting events.state at the
-+            // host's actual size, giving a consumer that drifted away another nudge toward
-+            // it without waiting on a configure that isn't coming. 30 is about half a
-+            // second at a typical 60fps commit cadence: fast enough that a stuck window
-+            // visibly recovers, slow enough not to fight a consumer that just needs its
-+            // ordinary 1-2 frame resize lag to catch up on its own.
-+            static constexpr uint32_t MANDATORY_WITHHOLD_RENUDGE_FRAMES = 30;
++        events.commit.emit();
++        state->onCommit();
++        needsFrame = false;
++        return true;
++    }
 +
-+            if (++waylandState.mandatoryWithholdStreak >= MANDATORY_WITHHOLD_RENUDGE_FRAMES) {
-+                waylandState.mandatoryWithholdStreak = 0;
-+                announceConfiguredSize();
++    if (SIZE_MISMATCH) {
++        // Everything below this whole if/else — the wl_surface.frame request and the
++        // bufferless wl_surface.commit that arms it — still runs regardless of which branch
++        // is taken, so the frame loop keeps turning and the consumer gets another chance
++        // once it catches up to the mandatory size. Reuses the same bufferless-commit shape
++        // the never-attach-before-first-configure path already relies on. Safe to keep
++        // requesting frames here (unlike the NOT_CONFIGURED case above): we're long past the
++        // first configure, so the host is definitely answering wl_callback.done normally.
++        if (!waylandState.warnedMandatorySize) {
++            backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: withholding a buffer of {} against a mandatory size of {}, waiting for a matching commit", name,
++                                                               state->internalState.buffer->size, *waylandState.mandatorySize));
++            waylandState.warnedMandatorySize = true;
++        }
++
++        // A consumer whose own rule engine keeps re-asserting a size that disagrees
++        // with the host's MANDATORY one (e.g. a pinned exact-resolution monitor rule
++        // reapplied by Hyprland's ensureMonitorStatus() after the state listener had
++        // already adapted to the host) can fight this forever: every commit mismatches,
++        // so every commit is withheld, and a withheld commit changes nothing the host
++        // would react to with a fresh configure — nothing ever forces a resolution.
++        // Re-announcing periodically breaks the tie by re-emitting events.state at the
++        // host's actual size, giving a consumer that drifted away another nudge toward
++        // it without waiting on a configure that isn't coming. 30 is about half a
++        // second at a typical 60fps commit cadence: fast enough that a stuck window
++        // visibly recovers, slow enough not to fight a consumer that just needs its
++        // ordinary 1-2 frame resize lag to catch up on its own.
++        //
++        // The re-announce is deferred to the backend's idle queue rather than called
++        // synchronously here: announceConfiguredSize() emits events.state and
++        // sched.frameReady, and a consumer reacting to either by synchronously calling
++        // back into commit() — verified against Hyprland: its monitor state listener does
++        // exactly this — would reenter this very function on the same stack, mutating
++        // `state`/`needsFrame`/the scheduler out from under the still-running outer call.
++        // addIdleEvent's callback runs from the consumer's own next event-loop iteration
++        // (same mechanism frameIdle already uses below), never inline with this call.
++        static constexpr uint32_t MANDATORY_WITHHOLD_RENUDGE_FRAMES = 30;
++
++        if (++waylandState.mandatoryWithholdStreak >= MANDATORY_WITHHOLD_RENUDGE_FRAMES) {
++            waylandState.mandatoryWithholdStreak = 0;
++
++            if (!mandatoryRenudgePending) {
++                mandatoryRenudgePending = true;
++                backend->backend->addIdleEvent(mandatoryRenudgeIdle);
 +            }
          }
 +    } else {
