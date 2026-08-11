@@ -1,6 +1,6 @@
 # Traps — laws, not suggestions
 
-1. Hyprland's `ninja install` writes an sbin `hyprland` symlink — and `cp` ONTO a symlink overwrites its TARGET (once replaced the compositor binary with the launcher). `rm` the symlink first. Launcher lives in `~/.local/bin`.
+1. Hyprland's install step writes a lowercase `bin/hyprland` symlink next to the real `bin/Hyprland` (a `create_symlink` in an `install(CODE ...)` rule, so it lands on any `cmake --install`, into `CMAKE_INSTALL_FULL_BINDIR` — never sbin) — and `cp` ONTO a symlink overwrites its TARGET (once replaced the compositor binary with the launcher). `rm` the symlink first. Launcher lives in `~/.local/bin`.
 2. Host sleep was killing the WSL VM (37/40 crashes within ~21s of wake): `powercfg /change standby-timeout-ac 0` (+ optional keep-awake script).
 3. hyprlang SILENTLY ignores one-line `block { key = val }` — no config error, the option just stays unset. Multi-line always. Debug logs are OFF by default; enable `debug:disable_logs=false` before trusting an empty log.
 4. Hyprland auto-reloads on config write; `hyprctl keyword` does NOT run the full reload path (e.g. xwayland:enabled reconstruction only happens on a real reload).

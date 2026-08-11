@@ -423,9 +423,19 @@ need_lua() {
 # fallback), so unlike libspng (which hyprgraphics does not actually use —
 # only its packaging metadata mentions it) this one is genuinely mandatory.
 #
-# Needs rustc >= 1.92.0 (librsvg's MSRV); this machine's default rustup
-# toolchain may be older, so bump it with `rustup update stable` first —
-# that's a user-level (~/.rustup) toolchain update, not a system package.
+# Needs rustc >= 1.92.0 (librsvg's MSRV). If the toolchain already on PATH is
+# older, install the MSRV as its OWN rustup toolchain and select it for this
+# process tree with RUSTUP_TOOLCHAIN — never `rustup update stable` and never
+# `rustup default`. Both of those mutate state shared with every other Rust
+# project on the machine (the `stable` channel's contents, or which toolchain
+# every unqualified `cargo` invocation gets); nothing this script does to make
+# ONE optional dependency build is allowed to change what the rest of the
+# user's system compiles with. `rustup toolchain install <version>` only adds a
+# toolchain, and RUSTUP_TOOLCHAIN scopes the choice to this script and the
+# builds it spawns.
+#
+# With librsvg2-devel documented in docs/install-wsl.md §1 this path rarely
+# fires at all — it is the from-source fallback for a system that lacks it.
 # ---------------------------------------------------------------------------
 
 LIBRSVG_MSRV="1.92.0"
@@ -437,13 +447,15 @@ ensure_rustc_msrv() {
     log "rustc: ${have} satisfies librsvg's MSRV ${LIBRSVG_MSRV}"
     return
   fi
-  log "rustc: ${have} is older than librsvg's MSRV ${LIBRSVG_MSRV}, running rustup update stable"
-  rustup update stable
+  log "rustc: ${have} is older than librsvg's MSRV ${LIBRSVG_MSRV}, installing toolchain ${LIBRSVG_MSRV} (scoped to this build, global default untouched)"
+  rustup toolchain install "${LIBRSVG_MSRV}" --profile minimal
+  export RUSTUP_TOOLCHAIN="${LIBRSVG_MSRV}"
   have="$(rustc --version | awk '{print $2}')"
   if [[ "$(printf '%s\n' "${LIBRSVG_MSRV}" "${have}" | sort -V | head -n1)" != "${LIBRSVG_MSRV}" ]]; then
-    err "rustc: still ${have} after rustup update stable, need >= ${LIBRSVG_MSRV}"
+    err "rustc: still ${have} under RUSTUP_TOOLCHAIN=${LIBRSVG_MSRV}, need >= ${LIBRSVG_MSRV}"
     exit 1
   fi
+  log "rustc: now ${have} via RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}"
 }
 
 # librsvg's meson.build hard-requires the `cargo-cbuild` program (from the

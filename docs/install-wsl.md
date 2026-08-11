@@ -43,16 +43,33 @@ re-run — that's the fallback for anything this list missed, not a bug.
 ```sh
 sudo dnf install -y \
   gcc-c++ make cmake git ninja-build pkgconf-pkg-config python3-pip \
+  bison readline-devel file-devel \
   wayland-devel wayland-protocols-devel libxkbcommon-devel \
+  libxkbcommon-x11-devel \
   libdrm-devel mesa-libEGL-devel mesa-libgbm-devel libglvnd-devel \
   pixman-devel cairo-devel cairo-gobject-devel pango-devel \
   libinput-devel libseat-devel systemd-devel \
   libxcb-devel xcb-util-devel xcb-util-wm-devel xcb-util-errors-devel \
   re2-devel tomlplusplus-devel \
   gdk-pixbuf2-devel glib2-devel harfbuzz-devel freetype-devel \
-  fontconfig-devel libpng-devel libxml2-devel \
+  fontconfig-devel libpng-devel libxml2-devel librsvg2-devel \
   xorg-x11-server-Xwayland-devel
 ```
+
+Two shapes of entry are mixed in there, deliberately. Most are libraries
+the finished compositor links against, and that half of the list was
+derived mechanically — `ldd` the built `Hyprland`, map every result back
+to its owning package with `rpm -qf`. The others exist for
+`bootstrap-deps.sh`'s *from-source fallbacks*: `libxkbcommon-x11-devel`,
+`librsvg2-devel` and `file-devel` are the three libraries it most often
+ends up rebuilding itself (Fedora ships base `libxkbcommon` without the
+x11 half, and neither `librsvg` nor `libmagic` headers are pulled in by
+anything else), and `bison` + `readline-devel` are build-time
+prerequisites of two of those rebuilds — libxkbcommon's meson build
+hard-requires `bison >= 3.6`, and `hyprctl` needs a `readline` with
+headers and a `.pc`. Omitting any of them is not an error; the build just
+spends the time compiling them from source instead of using yours, and
+the librsvg fallback additionally drags in a Rust toolchain.
 
 `ninja-build` matters specifically: every meson-based project this stack
 needs (`hyprland-protocols`, plus eight of `bootstrap-deps.sh`'s own
@@ -82,9 +99,27 @@ adapters/hyprland/scripts/build-stack.sh      # build all 9, in order, into buil
 ```
 
 Each of these is idempotent — safe to re-run after a partial/failed run;
-only what's still missing gets (re)built. `build/` is entirely
-self-contained and gitignored; `rm -rf build/` undoes all of this section
-with nothing left anywhere else on the system.
+only what's still missing gets (re)built. `build/` is gitignored and
+holds every source clone, object file and installed artifact, so
+`rm -rf build/` removes essentially all of it.
+
+Not *quite* all, though — `bootstrap-deps.sh` can reach outside `build/`
+in three places, all of them user-level (never system-wide, never
+`sudo`), and all of them only when your system is missing something:
+
+| What | Where | When |
+|---|---|---|
+| `meson` | `~/.local` (`pip3 install --user meson`) | only if `meson` isn't already on `PATH` |
+| `cargo-c` (`cargo-cbuild`) | `~/.cargo/bin` (`cargo install cargo-c`) | only on the librsvg from-source fallback |
+| a rustup toolchain | `~/.rustup` (`rustup toolchain install <MSRV>`) | same fallback, and only if your `rustc` is older than librsvg's MSRV |
+
+The rustup one is deliberately *scoped*: it installs the MSRV as an
+additional toolchain and selects it for that build with
+`RUSTUP_TOOLCHAIN`. It never runs `rustup default` or `rustup update
+stable`, so your global default toolchain — and what every other Rust
+project on the machine compiles with — is left exactly as it was.
+Installing `librsvg2-devel` in step 1 keeps the whole Rust path from
+firing at all.
 
 This takes a while (`Hyprland` itself is the long pole). When it's done,
 `build/prefix/bin/Hyprland` and `build/prefix/bin/hyprctl` should exist and
@@ -166,7 +201,7 @@ chmod +x ~/.local/bin/hyprland
 ```
 
 **`docs/traps.md` #1 — do not put this anywhere else.** Hyprland's own
-`ninja install` (step 2, above) writes a *lowercase* `hyprland` symlink
+cmake install step (step 2, above) writes a *lowercase* `hyprland` symlink
 next to the real `Hyprland` binary (`build/prefix/bin/hyprland ->
 build/prefix/bin/Hyprland`). `cp` onto an *existing* symlink follows it and
 overwrites its *target* — copying this launcher onto that path would
@@ -347,6 +382,9 @@ software rendering).
 | What | Where | From step |
 |---|---|---|
 | Repo clone + all build artifacts | wherever you cloned it (e.g. `~/wsl-desktop`) | 2 |
+| `meson` (only if it installed one) | `~/.local` — `pip3 uninstall meson` | 2 |
+| `cargo-c` (only on the librsvg fallback) | `~/.cargo/bin` — `cargo uninstall cargo-c` | 2 |
+| An extra rustup toolchain (same fallback) | `~/.rustup` — `rustup toolchain uninstall <version>`; your default was never changed | 2 |
 | `PATH` line in your shell rc | `~/.bashrc` or equivalent (your own edit) | 3 |
 | `/etc/ld.so.conf.d/wsl-desktop.conf` | system, `sudo`-owned | 3 |
 | `/etc/modules-load.d/vgem.conf` | system, `sudo`-owned | 4 |
@@ -361,6 +399,14 @@ software rendering).
 ```sh
 # 2: build artifacts (only if you're removing the whole checkout)
 rm -rf ~/wsl-desktop   # match your actual clone path
+
+# 2: the three user-level things bootstrap-deps.sh can install outside
+#    build/ — each only if it installed it for you, and each safe to leave
+#    in place if you use it for anything else.
+pip3 uninstall meson
+cargo uninstall cargo-c
+rustup toolchain list                    # then, for one this build added:
+# rustup toolchain uninstall <version>
 
 # 3
 sudo rm -f /etc/ld.so.conf.d/wsl-desktop.conf
