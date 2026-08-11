@@ -233,6 +233,61 @@ build_libmagic() {
 }
 
 # ---------------------------------------------------------------------------
+# GNU readline 8.3 — autotools release tarball from ftp.gnu.org (like
+# libmagic above, no git clone: readline's canonical distribution is
+# release tarballs, not a tagged git repo). Hyprland's hyprctl subproject
+# (hyprctl/CMakeLists.txt) pkg_check_modules's plain "readline"; this
+# machine's libreadline.so.8 came in only as some other package's runtime
+# dependency — no readline-devel, so no headers, no .pc, no unversioned
+# .so. 8.3 ships its own readline.pc.in (older releases didn't), so a
+# plain ./configure && make install would be enough for the *static* lib
+# — but its shlib/Makefile builds the *shared* one (what we actually
+# want) with an empty SHLIB_LIBS on this host's linux flavor, even though
+# configure's own TERMCAP_LIB detection correctly found `-ltermcap`
+# resolves (confirmed separately: /usr/lib64/libtermcap.so exists and
+# links fine). The result is a libreadline.so with UP/BC/PC/tgetent/etc.
+# left as unresolved externals it expects the *loading program* to
+# provide — invisible when bash loads it (bash links ncurses itself), but
+# once $PREFIX/lib is on every process's LD_LIBRARY_PATH (env.sh), any
+# other readline-linked system tool that doesn't *also* link ncurses
+# itself (this box's `awk`/gawk, at least) picks up our copy and crashes
+# with "undefined symbol: UP" — self-inflicted, no downstream user
+# needed: build-stack.sh's own `awk` call broke immediately. Overriding
+# SHLIB_LIBS=-ltermcap on the make invocation (the exact value configure
+# already decided TERMCAP_LIB should be) makes the .so self-contained.
+#
+# That still leaves readline.pc itself broken for anyone doing
+# `pkg-config --cflags` (not just --libs): it carries a
+# `Requires.private: termcap` line, and this system has no termcap.pc at
+# all (only the bare .so — see above), so pkg-config hard-fails
+# resolving it ("Package 'termcap' ... not found") for *every* query,
+# cflags included, which is exactly the flags Hyprland's hyprctl target
+# needs. Now that libreadline.so links -ltermcap itself, nothing actually
+# needs that Requires.private line to be resolvable — strip it.
+# https://ftp.gnu.org/gnu/readline/
+# ---------------------------------------------------------------------------
+
+build_readline() {
+  local dep_dir="${DEPS_DIR}/readline" src="${DEPS_DIR}/readline/src"
+  local version=8.3
+  if [[ ! -d "${src}" ]]; then
+    mkdir -p -- "${dep_dir}"
+    local tarball="${dep_dir}/readline-${version}.tar.gz"
+    log "readline: downloading readline-${version}.tar.gz from ftp.gnu.org"
+    curl -fsSL --max-time 120 -o "${tarball}" "https://ftp.gnu.org/gnu/readline/readline-${version}.tar.gz"
+    tar -xzf "${tarball}" -C "${dep_dir}"
+    rm -f -- "${tarball}"
+    mv -- "${dep_dir}/readline-${version}" "${src}"
+  else
+    log "readline: source already present at ${src}, skipping download"
+  fi
+  log "readline: configure + make install (SHLIB_LIBS=-ltermcap, see comment above)"
+  ( cd "${src}" && ./configure --prefix="${PREFIX}" && make -j"${JOBS}" SHLIB_LIBS=-ltermcap && make install SHLIB_LIBS=-ltermcap )
+  log "readline: stripping unresolvable Requires.private: termcap from readline.pc (see comment above)"
+  sed -i '/^Requires\.private:\s*termcap\s*$/d' "${PREFIX}/lib/pkgconfig/readline.pc"
+}
+
+# ---------------------------------------------------------------------------
 # glaze v7.2.0 — header-only, cmake install. Version pinned to match
 # Hyprland v0.56.2's CMakeLists.txt find_package(glaze 7...<8) / its own
 # FetchContent fallback (GLAZE_VERSION v7.2.0).
@@ -420,6 +475,219 @@ build_librsvg() {
 }
 
 # ---------------------------------------------------------------------------
+# pugixml v1.16 — cmake, ships its own pkg-config template. Needed by
+# hyprwayland-scanner (the first project in build-stack.sh's order) to
+# parse the wayland protocol XML it scans.
+# https://github.com/zeux/pugixml
+# ---------------------------------------------------------------------------
+
+build_pugixml() {
+  local src="${DEPS_DIR}/pugixml/src" build="${DEPS_DIR}/pugixml/build"
+  git_shallow_clone "${src}" https://github.com/zeux/pugixml.git v1.16
+  rm -rf -- "${build}"
+  log "pugixml: cmake configure"
+  cmake -S "${src}" -B "${build}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DBUILD_SHARED_LIBS=ON
+  log "pugixml: cmake build + install"
+  cmake --build "${build}" -j"${JOBS}" --target install
+}
+
+# ---------------------------------------------------------------------------
+# wayland-protocols 1.49 — meson. Hyprland v0.56.2 requires
+# wayland-protocols>=1.49; this machine's system package is 1.48, one patch
+# release short, so pkg-config genuinely can't satisfy the pin and this one
+# has to be built into $PREFIX despite a close system version existing.
+#
+# 1.49's XML uses the `frozen` interface attribute, added to wayland core's
+# protocol.dtd only in wayland 1.25 (this machine has system wayland
+# 1.24.0). wayland-protocols' own meson build optionally self-generates
+# convenience enum headers by running `wayland-scanner --strict` against
+# every protocol XML for validation; with the older DTD that step hard-fails
+# on any 1.49 protocol using `frozen`, even though we don't need those
+# headers at all — Hyprland/aquamarine consume the *.xml files directly via
+# hyprwayland-scanner, never wayland-protocols' own generated headers.
+#
+# wayland-protocols' meson.build makes that generation conditional on
+# `dependency('wayland-scanner', ..., required: false).found()` (true only
+# when tests=false, which we pass) — so shadowing wayland-scanner with a
+# same-named but deliberately-too-old-to-match .pc file, first on
+# PKG_CONFIG_PATH for just this one configure call, makes the dependency
+# probe report "not found" and skips header generation entirely, leaving
+# the *.xml install + wayland-protocols.pc untouched. Building our own
+# newer libwayland/wayland-scanner just to satisfy this optional, unused
+# feature would be a much bigger (and unnecessary) dependency to take on.
+# https://gitlab.freedesktop.org/wayland/wayland-protocols
+# ---------------------------------------------------------------------------
+
+build_wayland_protocols() {
+  local src="${DEPS_DIR}/wayland-protocols/src" build="${DEPS_DIR}/wayland-protocols/build"
+  git_shallow_clone "${src}" https://gitlab.freedesktop.org/wayland/wayland-protocols.git 1.49
+
+  local shim_dir="${DEPS_DIR}/wayland-protocols/scanner-shim"
+  mkdir -p -- "${shim_dir}"
+  cat >"${shim_dir}/wayland-scanner.pc" <<'EOF'
+Name: Wayland Scanner (shadowed by wsl-desktop bootstrap-deps.sh)
+Description: intentionally-too-old shim so wayland-protocols' meson build skips its optional self-generated enum headers (see build_wayland_protocols comment in bootstrap-deps.sh)
+Version: 0.0.0
+EOF
+
+  rm -rf -- "${build}"
+  log "wayland-protocols: meson setup (wayland-scanner shadowed)"
+  PKG_CONFIG_PATH="${shim_dir}:${PKG_CONFIG_PATH}" meson setup "${build}" "${src}" \
+    --prefix="${PREFIX}" \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dtests=false
+  log "wayland-protocols: meson compile -j${JOBS}"
+  meson compile -C "${build}" -j"${JOBS}"
+  log "wayland-protocols: meson install"
+  meson install -C "${build}"
+}
+
+# need_wayland_protocols — pc_need's system/skipped/built pattern, but (like
+# need_lua) gated on a version constraint rather than mere resolution: the
+# system package genuinely resolves via pkg-config (1.48), just one patch
+# release below the >=1.49 pin, so pc_need's plain `--exists` would wrongly
+# accept it.
+need_wayland_protocols() {
+  local v
+
+  if PKG_CONFIG_PATH="${SYSTEM_PKG_CONFIG_PATH}" pkg-config --exists 'wayland-protocols >= 1.49'; then
+    v="$(PKG_CONFIG_PATH="${SYSTEM_PKG_CONFIG_PATH}" pkg-config --modversion wayland-protocols)"
+    log "wayland-protocols: system package satisfies '>=1.49' (${v})"
+    record wayland-protocols system
+    return
+  fi
+
+  if pkg-config --exists 'wayland-protocols >= 1.49'; then
+    v="$(pkg-config --modversion wayland-protocols)"
+    log "wayland-protocols: already built into \$PREFIX by a previous run (${v})"
+    record wayland-protocols skipped
+    return
+  fi
+
+  log "wayland-protocols: no wayland-protocols>=1.49 resolvable via pkg-config, building"
+  build_wayland_protocols
+
+  pkg-config --exists 'wayland-protocols >= 1.49' || { err "wayland-protocols: build_wayland_protocols completed but wayland-protocols>=1.49 still doesn't resolve"; exit 1; }
+  v="$(pkg-config --modversion wayland-protocols)"
+  log "wayland-protocols: built, now resolves (${v})"
+  record wayland-protocols built
+}
+
+# ---------------------------------------------------------------------------
+# muparser v2.3.5 — cmake, ships its own pkg-config template.
+# https://github.com/beltoforion/muparser
+# ---------------------------------------------------------------------------
+
+build_muparser() {
+  local src="${DEPS_DIR}/muparser/src" build="${DEPS_DIR}/muparser/build"
+  git_shallow_clone "${src}" https://github.com/beltoforion/muparser.git v2.3.5
+  rm -rf -- "${build}"
+  log "muparser: cmake configure"
+  cmake -S "${src}" -B "${build}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DENABLE_SAMPLES=OFF \
+    -DENABLE_OPENMP=OFF
+  log "muparser: cmake build + install"
+  cmake --build "${build}" -j"${JOBS}" --target install
+}
+
+# ---------------------------------------------------------------------------
+# Little-CMS (lcms2) lcms2.19 — autotools, but (like hwdata) the release tag
+# ships a pre-generated ./configure so no autoreconf is needed.
+# https://github.com/mm2/Little-CMS
+# ---------------------------------------------------------------------------
+
+build_lcms2() {
+  local src="${DEPS_DIR}/lcms2/src"
+  git_shallow_clone "${src}" https://github.com/mm2/Little-CMS.git lcms2.19
+  log "lcms2: configure + make install"
+  ( cd "${src}" && ./configure --prefix="${PREFIX}" && make -j"${JOBS}" && make install )
+}
+
+# ---------------------------------------------------------------------------
+# libei 1.6.0 — meson. Provides both libei-1.0 (client) and libeis-1.0
+# (server); Hyprland only needs libeis-1.0, but building both is the normal
+# way to consume this project. liboeffis (needs a system D-Bus/systemd
+# dependency) and tests/docs are disabled — none of that is needed here.
+# https://gitlab.freedesktop.org/libinput/libei
+# ---------------------------------------------------------------------------
+
+build_libei() {
+  local src="${DEPS_DIR}/libei/src" build="${DEPS_DIR}/libei/build"
+  git_shallow_clone "${src}" https://gitlab.freedesktop.org/libinput/libei.git 1.6.0
+  meson_build libei "${src}" "${build}" \
+    -Dtests=disabled \
+    -Dliboeffis=disabled \
+    -Dlibei=enabled \
+    -Dlibeis=enabled
+}
+
+# ---------------------------------------------------------------------------
+# glslang 16.5.0 — cmake, CMake-CONFIG-only package (no .pc file); Hyprland
+# links glslang::glslang / glslang::glslang-default-resource-limits /
+# glslang::SPIRV for its shader compiler. ENABLE_OPT and the glslang
+# binaries/tests all pull in SPIRV-Tools, which we don't have and don't
+# need just to get the glslang *library* — disable them.
+# https://github.com/KhronosGroup/glslang
+# ---------------------------------------------------------------------------
+
+# Probe by running find_package() the same way Hyprland's CMakeLists.txt
+# will, against the given CMAKE_PREFIX_PATH — glslang has no pkg-config
+# file, so pc_need's pattern doesn't apply. Mirrors glaze_found below.
+#
+# `project(glslang_probe CXX)`, not `NONE` like glaze_found: glslang-config
+# .cmake does `find_dependency(Threads)`, and FindThreads.cmake itself
+# hard-errors ("only works if either C or CXX language is enabled") unless a
+# compiler is enabled — glaze's config has no such dependency, so its NONE
+# probe is fine, but glslang's needs a real language enabled to even load.
+glslang_found() {
+  local cmake_prefix_path="$1"
+  local probe_dir rc
+  probe_dir="$(mktemp -d)"
+  cat >"${probe_dir}/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.19)
+project(glslang_probe CXX)
+find_package(glslang CONFIG REQUIRED)
+EOF
+  rc=0
+  CMAKE_PREFIX_PATH="${cmake_prefix_path}" cmake -S "${probe_dir}" -B "${probe_dir}/build" >/dev/null 2>&1 || rc=1
+  rm -rf -- "${probe_dir}"
+  return "${rc}"
+}
+
+build_glslang() {
+  local src="${DEPS_DIR}/glslang/src" build="${DEPS_DIR}/glslang/build"
+  git_shallow_clone "${src}" https://github.com/KhronosGroup/glslang.git 16.5.0
+  rm -rf -- "${build}"
+  log "glslang: cmake configure"
+  # CMAKE_INSTALL_LIBDIR=lib, not GNUInstallDirs' Fedora-default lib64:
+  # find_package(CONFIG) only appends lib/cmake/<name> (and share/cmake
+  # /<name>) to a *user-supplied* CMAKE_PREFIX_PATH entry — lib64/cmake is
+  # apparently only tried for CMAKE_SYSTEM_PREFIX_PATH roots (/usr,
+  # /usr/local), not ours. Installing glslang's *-config.cmake under lib64
+  # left it unfindable via CMAKE_PREFIX_PATH="${PREFIX}" even though the
+  # file was right there. Same reasoning applies to build-stack.sh's own
+  # cmake projects (hyprwayland-scanner ships a CONFIG package aquamarine
+  # and Hyprland both find_package() by name).
+  cmake -S "${src}" -B "${build}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DGLSLANG_TESTS=OFF \
+    -DENABLE_GLSLANG_BINARIES=OFF \
+    -DENABLE_OPT=OFF \
+    -DBUILD_EXTERNAL=OFF \
+    -DGLSLANG_ENABLE_INSTALL=ON
+  log "glslang: cmake build + install"
+  cmake --build "${build}" -j"${JOBS}" --target install
+}
+
+# ---------------------------------------------------------------------------
 # need() { pkg-config --exists "$1" || build_"$2"; } pattern, generalized to
 # accept >1 pkg-config name (e.g. hyprgraphics wants libmagic, which is the
 # .pc name; xkbcommon-x11 is its own .pc distinct from base xkbcommon) and
@@ -465,7 +733,13 @@ main() {
   pc_need libliftoff build_libliftoff libliftoff
   pc_need xkbcommon-x11 build_libxkbcommon xkbcommon-x11
   pc_need libmagic build_libmagic libmagic
+  pc_need readline build_readline readline
   pc_need librsvg-2.0 build_librsvg librsvg-2.0
+  pc_need pugixml build_pugixml pugixml
+  need_wayland_protocols
+  pc_need muparser build_muparser muparser
+  pc_need lcms2 build_lcms2 lcms2
+  pc_need libeis-1.0 build_libei libeis-1.0
 
   if PATH="${SYSTEM_PATH}" glaze_found "${SYSTEM_CMAKE_PREFIX_PATH}"; then
     log "glaze: system package satisfies find_package(glaze)"
@@ -479,6 +753,20 @@ main() {
     glaze_found "${CMAKE_PREFIX_PATH}" || { err "glaze: build_glaze completed but find_package(glaze) still fails"; exit 1; }
     log "glaze: built, now resolves"
     record glaze built
+  fi
+
+  if PATH="${SYSTEM_PATH}" glslang_found "${SYSTEM_CMAKE_PREFIX_PATH}"; then
+    log "glslang: system package satisfies find_package(glslang)"
+    record glslang system
+  elif glslang_found "${CMAKE_PREFIX_PATH}"; then
+    log "glslang: already built into \$PREFIX by a previous run"
+    record glslang skipped
+  else
+    log "glslang: not found, building"
+    build_glslang
+    glslang_found "${CMAKE_PREFIX_PATH}" || { err "glslang: build_glslang completed but find_package(glslang) still fails"; exit 1; }
+    log "glslang: built, now resolves"
+    record glslang built
   fi
 
   need_lua
