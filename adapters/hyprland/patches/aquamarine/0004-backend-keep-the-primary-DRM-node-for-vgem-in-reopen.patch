@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
 Date: Tue, 11 Aug 2026 09:08:32 +0200
-Subject: [PATCH 4/4] backend: keep the primary DRM node for vgem in
+Subject: [PATCH 04/10] backend: keep the primary DRM node for vgem in
  reopenDRMNode
 
 reopenDRMNode() prefers the render node (drmGetRenderDeviceNameFromFd)

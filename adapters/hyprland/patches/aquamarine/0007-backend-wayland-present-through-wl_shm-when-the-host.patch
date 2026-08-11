@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 09:52:38 +0200
+Subject: [PATCH 07/10] backend/wayland: present through wl_shm when the host
+ has no dmabuf
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Wayland backend has only ever known how to present one way: import the
+consumer's rendered dmabuf into the host through zwp_linux_dmabuf_v1. A host
+that doesn't offer that global gets "Missing protocols" and no display at
+all.
+
+WSLg is such a host. Its Weston advertises wl_shm, wl_compositor, xdg_wm_base
+and nothing to import a dmabuf through, so every compositor built on this
+backend is dead on arrival there — not degraded, dead.
+
+Add a second presentation path for that case. When the registry roundtrip
+leaves us without a usable zwp_linux_dmabuf_v1 (absent, failed to init, or
+advertising no formats), enter shm mode: advertise XRGB8888/ARGB8888 as the
+render formats, and present each frame by mapping the finished GBM bo and
+copying it into a wl_shm buffer attached to the host surface.
+
+Details that are not obvious:
+
+  - The advertised modifier is DRM_FORMAT_MOD_INVALID, not MOD_LINEAR. WSL's
+    d3d12 gbm backend refuses an explicit LINEAR allocation outright, and
+    gbm_bo_map() linearises whatever layout the driver did pick, so asking
+    for LINEAR buys nothing and costs the allocation.
+
+  - The copy uses the stride gbm_bo_map() reported, which beginDataPtr folds
+    into its returned length as mapStride * height — never the dmabuf
+    attribute stride. d3d12 linearises into a staging copy with a pitch of
+    its own; walking rows at the attribute stride against that mapping skews
+    the image diagonally.
+
+  - The pool is carved into three slots, each with its own wl_buffer, and a
+    slot is only reused once the host has sent wl_buffer.release for it. One
+    allocation covers a mode change, and three is enough that the
+    frame-callback-gated commit loop never has to wait on one.
+
+Shm mode still needs a render device, because the consumer still renders
+with EGL into GBM buffers — we only take over where those buffers would have
+been handed to the host. initDmabuf() is what normally supplies that node
+and it hasn't run, so fall back to AQ_DRM_DEVICES.
+
+AQ_FORCE_SHM=1 takes this path even where dmabuf works. Without it the code
+is only reachable on a host you probably don't have in front of you.
+---
+ include/aquamarine/backend/Wayland.hpp |  39 +++-
+ src/backend/Wayland.cpp                | 288 +++++++++++++++++++++++--
+ 2 files changed, 312 insertions(+), 15 deletions(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index 424bcc9..8806496 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -6,10 +6,12 @@
+ #include "../output/Output.hpp"
+ #include "../input/Input.hpp"
+ #include <hyprutils/memory/WeakPtr.hpp>
++#include <hyprutils/math/Region.hpp>
+ #include <wayland-client.h>
+ #include <wayland.hpp>
+ #include <xdg-shell.hpp>
+ #include <linux-dmabuf-v1.hpp>
++#include <array>
+ #include <tuple>
+ 
+ namespace Aquamarine {
+@@ -59,16 +61,28 @@ namespace Aquamarine {
+       private:
+         CWaylandOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_);
+ 
++        // One frame's worth of wl_shm storage. See shmState below.
++        struct SSHMSlot {
++            Hyprutils::Memory::CSharedPointer<CCWlBuffer> buffer;
++            uint8_t*                                      data = nullptr; // into shmState.data, never owned
++            bool                                          busy = false;   // attached, no wl_buffer.release yet
++        };
++
+         Hyprutils::Memory::CWeakPointer<CWaylandBackend>  backend;
+ 
+         Hyprutils::Memory::CSharedPointer<CWaylandBuffer> wlBufferFromBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buffer);
+ 
++        bool                                              presentSHM(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& size, uint32_t format);
++        bool                                              reconfigureSHMPool(const Hyprutils::Math::Vector2D& size, uint32_t format);
++        void                                              destroySHMPool();
++        SSHMSlot*                                         acquireSHMSlot();
++
+         void                                              onFrameDone();
+         void                                              onEnter(Hyprutils::Memory::CSharedPointer<CCWlPointer> pointer, uint32_t serial);
+ 
+         // frame loop — unified scheduler shared with DRM. See CFrameScheduler.
+-        CFrameScheduler                                   sched;
+-        Hyprutils::Signal::CHyprSignalListener            frameReadyListener;
++        CFrameScheduler                                              sched;
++        Hyprutils::Signal::CHyprSignalListener                       frameReadyListener;
+         Hyprutils::Memory::CSharedPointer<std::function<void(void)>> frameIdle;
+ 
+         struct {
+@@ -90,6 +104,23 @@ namespace Aquamarine {
+             Hyprutils::Memory::CSharedPointer<CCWlCallback>  frameCallback;
+         } waylandState;
+ 
++        // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
++        // SHM_SLOTS equal slots, each with a wl_buffer of its own. Unused otherwise.
++        static constexpr size_t SHM_SLOTS = 3;
++
++        struct {
++            Hyprutils::Memory::CSharedPointer<CCWlShmPool> pool;
++            uint8_t*                                       data    = nullptr; // mmap of the whole pool
++            size_t                                         dataLen = 0;
++            size_t                                         stride  = 0; // of one slot, in bytes
++            size_t                                         slotLen = 0;
++            Hyprutils::Math::Vector2D                      size;
++            uint32_t                                       format = DRM_FORMAT_INVALID;
++            std::array<SSHMSlot, SHM_SLOTS>                slots;
++            size_t                                         lastSlot     = 0;
++            bool                                           warnedNoFree = false;
++        } shmState;
++
+         friend class CWaylandBackend;
+         friend class CWaylandPointer;
+     };
+@@ -165,6 +196,10 @@ namespace Aquamarine {
+         // state
+         size_t lastOutputID = 0;
+ 
++        // Present by copying into wl_shm buffers rather than importing dmabufs. Set when
++        // the host offers no usable zwp_linux_dmabuf_v1, or forced with AQ_FORCE_SHM=1.
++        bool shmMode = false;
++
+         // dmabuf formats
+         std::vector<SDRMFormat> dmabufFormats;
+ 
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 69e00b4..23f169f 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -61,6 +61,25 @@ wl_shm_format shmFormatFromDRM(uint32_t drmFormat) {
+     return (wl_shm_format)drmFormat;
+ }
+ 
++// 0 for anything shm mode can't present. wl_shm only guarantees ARGB8888 and XRGB8888,
++// which is exactly what SHM_RENDER_FORMATS advertises, so nothing else should reach here.
++static size_t shmBytesPerPixel(uint32_t drmFormat) {
++    switch (drmFormat) {
++        case DRM_FORMAT_XRGB8888:
++        case DRM_FORMAT_ARGB8888: return 4;
++        default: return 0;
++    }
++}
++
++// What shm mode tells the consumer it can render into. The modifier is deliberately
++// DRM_FORMAT_MOD_INVALID and not DRM_FORMAT_MOD_LINEAR: WSL's d3d12 gbm backend refuses an
++// explicit LINEAR allocation, and gbm_bo_map() linearises whatever layout the driver
++// actually picked, which is all the copy in presentSHM needs.
++static const std::vector<SDRMFormat> SHM_RENDER_FORMATS = {
++    SDRMFormat{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}},
++    SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}},
++};
++
+ Aquamarine::CWaylandBackend::~CWaylandBackend() {
+     outputs.clear();
+     keyboards.clear();
+@@ -129,7 +148,8 @@ bool Aquamarine::CWaylandBackend::start() {
+         } else if (NAME == "wl_compositor") {
+             const uint32_t BINDVERSION = std::min<uint32_t>(6, version);
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, BINDVERSION, id)));
+-            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, BINDVERSION));
++            waylandState.compositor =
++                makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, BINDVERSION));
+         } else if (NAME == "wl_shm") {
+             const uint32_t BINDVERSION = std::min<uint32_t>(1, version);
+             TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, BINDVERSION, id)));
+@@ -157,11 +177,34 @@ bool Aquamarine::CWaylandBackend::start() {
+     if (!waylandState.seat)
+         backend->log(AQ_LOG_WARNING, "Wayland: host advertises no wl_seat, continuing without input");
+ 
+-    if (!waylandState.xdg || !waylandState.compositor || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
+-        backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols");
++    if (!waylandState.xdg || !waylandState.compositor || !waylandState.shm) {
++        backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols (need wl_compositor, xdg_wm_base and wl_shm)");
+         return false;
+     }
+ 
++    // WSLg's Weston offers no zwp_linux_dmabuf_v1 whatsoever, so there is nothing to
++    // import a rendered dmabuf through. Fall back to presenting through wl_shm, which
++    // every host has to implement. AQ_FORCE_SHM takes that path even where dmabuf works,
++    // which is the only way to exercise it on a developer's own desktop.
++    const bool FORCESHM = envEnabled("AQ_FORCE_SHM");
++    shmMode             = FORCESHM || !waylandState.dmabuf || waylandState.dmabufFailed || dmabufFormats.empty();
++
++    if (shmMode) {
++        backend->log(AQ_LOG_DEBUG, std::format("Wayland: presenting through wl_shm ({})", FORCESHM ? "AQ_FORCE_SHM=1" : "host advertises no usable zwp_linux_dmabuf_v1"));
++
++        // initDmabuf() is normally what hands us a DRM node, and in shm mode it either
++        // never ran or found nothing usable. The consumer still renders with EGL into GBM
++        // buffers — we only take over at the point of handing them to the host — so it
++        // still needs a device, and AQ_DRM_DEVICES is the only source left.
++        if (drmState.fd < 0)
++            drmState.fd = openExplicitDRMDevice();
++
++        if (drmState.fd < 0) {
++            backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: shm presentation still needs a render device, name one in AQ_DRM_DEVICES");
++            return false;
++        }
++    }
++
+     dispatchEvents();
+ 
+     createOutput();
+@@ -564,10 +607,16 @@ bool Aquamarine::CWaylandBackend::initDmabuf() {
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
++    if (shmMode)
++        return SHM_RENDER_FORMATS;
++
+     return dmabufFormats;
+ }
+ 
+ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getCursorFormats() {
++    if (shmMode)
++        return SHM_RENDER_FORMATS;
++
+     return dmabufFormats;
+ }
+ 
+@@ -666,6 +715,8 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+     events.destroy.emit();
+     // frameIdle captures a raw this and may still be queued; pull it before we die.
+     backend->backend->removeIdleEvent(frameIdle);
++    // Same reasoning for the shm slots' release listeners, which capture this too.
++    destroySHMPool();
+     if (waylandState.xdgToplevel)
+         waylandState.xdgToplevel->sendDestroy();
+     if (waylandState.xdgSurface)
+@@ -744,20 +795,27 @@ bool Aquamarine::CWaylandOutput::commit() {
+         return true;
+     }
+ 
+-    auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
++    if (backend->shmMode) {
++        // No dmabuf to hand over: copy the rendered pixels into a wl_shm buffer instead.
++        // presentSHM does its own attach + damage, since only it knows what it copied.
++        if (!presentSHM(state->internalState.buffer, pixelSize, format))
++            return false;
++    } else {
++        auto wlBuffer = wlBufferFromBuffer(state->internalState.buffer);
+ 
+-    if (!wlBuffer) {
+-        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
+-        return false;
+-    }
++        if (!wlBuffer) {
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
++            return false;
++        }
+ 
+-    if (wlBuffer->pendingRelease)
+-        backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: pending state has a non-released buffer??", name));
++        if (wlBuffer->pendingRelease)
++            backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: pending state has a non-released buffer??", name));
+ 
+-    wlBuffer->pendingRelease = true;
++        wlBuffer->pendingRelease = true;
+ 
+-    waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
+-    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++        waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
++        waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++    }
+ 
+     // Register the next wl_surface.frame callback as part of this commit's pending state,
+     // but only if one isn't already pending. A consumer that commits twice in quick
+@@ -814,6 +872,203 @@ SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> bu
+     return wlBuffer;
+ }
+ 
++void Aquamarine::CWaylandOutput::destroySHMPool() {
++    for (auto& s : shmState.slots) {
++        if (s.buffer && s.buffer->resource())
++            s.buffer->sendDestroy();
++        s.buffer.reset();
++        s.data = nullptr;
++        s.busy = false;
++    }
++
++    if (shmState.pool && shmState.pool->resource())
++        shmState.pool->sendDestroy();
++    shmState.pool.reset();
++
++    if (shmState.data) {
++        munmap(shmState.data, shmState.dataLen);
++        shmState.data = nullptr;
++    }
++
++    shmState.dataLen = 0;
++    shmState.stride  = 0;
++    shmState.slotLen = 0;
++    shmState.size    = {};
++    shmState.format  = DRM_FORMAT_INVALID;
++}
++
++// (Re)build the pool backing shm presentation. One shm file holds every slot back to back
++// so a mode change is a single allocation, and the slots' wl_buffers differ only by their
++// offset into it.
++bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32_t format) {
++    if (shmState.pool && shmState.size == size && shmState.format == format)
++        return true;
++
++    destroySHMPool();
++
++    const size_t BPP = shmBytesPerPixel(format);
++    if (!BPP || size.x < 1 || size.y < 1) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: cannot build a wl_shm pool for {} at {}", name, fourccToName(format), size));
++        return false;
++    }
++
++    const size_t STRIDE  = (size_t)size.x * BPP;
++    const size_t SLOTLEN = STRIDE * (size_t)size.y;
++    const size_t POOLLEN = SLOTLEN * SHM_SLOTS;
++
++    int          fd = allocateSHMFile(POOLLEN);
++    if (fd < 0) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to allocate a {} byte shm file", name, POOLLEN));
++        return false;
++    }
++
++    void* data = mmap(nullptr, POOLLEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (data == MAP_FAILED) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to mmap the shm pool: {}", name, strerror(errno)));
++        close(fd);
++        return false;
++    }
++
++    shmState.pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(fd, POOLLEN));
++
++    // The host mmaps the fd itself, and our own mapping outlives the descriptor.
++    close(fd);
++
++    if (!shmState.pool->resource()) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to create a wl_shm pool", name));
++        munmap(data, POOLLEN);
++        shmState.pool.reset();
++        return false;
++    }
++
++    shmState.data    = (uint8_t*)data;
++    shmState.dataLen = POOLLEN;
++    shmState.stride  = STRIDE;
++    shmState.slotLen = SLOTLEN;
++    shmState.size    = size;
++    shmState.format  = format;
++
++    for (size_t i = 0; i < SHM_SLOTS; ++i) {
++        auto& slot  = shmState.slots.at(i);
++        slot.buffer = makeShared<CCWlBuffer>(shmState.pool->sendCreateBuffer(i * SLOTLEN, size.x, size.y, STRIDE, shmFormatFromDRM(format)));
++
++        if (!slot.buffer->resource()) {
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to create wl_shm slot {}", name, i));
++            destroySHMPool();
++            return false;
++        }
++
++        slot.buffer->setRelease([this, i](CCWlBuffer* r) { shmState.slots.at(i).busy = false; });
++        slot.data = shmState.data + (i * SLOTLEN);
++        slot.busy = false;
++    }
++
++    shmState.lastSlot     = SHM_SLOTS - 1;
++    shmState.warnedNoFree = false;
++
++    backend->backend->log(AQ_LOG_DEBUG,
++                          std::format("Output {}: wl_shm pool: {} slots of {} {} at stride {} ({} bytes)", name, SHM_SLOTS, size, fourccToName(format), STRIDE, POOLLEN));
++
++    return true;
++}
++
++// Round-robin from the slot after the last one used, skipping any the host hasn't released.
++Aquamarine::CWaylandOutput::SSHMSlot* Aquamarine::CWaylandOutput::acquireSHMSlot() {
++    auto pick = [this]() -> SSHMSlot* {
++        for (size_t i = 1; i <= SHM_SLOTS; ++i) {
++            const size_t IDX  = (shmState.lastSlot + i) % SHM_SLOTS;
++            auto&        slot = shmState.slots.at(IDX);
++
++            if (slot.busy || !slot.buffer)
++                continue;
++
++            shmState.lastSlot = IDX;
++            return &slot;
++        }
++        return nullptr;
++    };
++
++    if (auto* slot = pick())
++        return slot;
++
++    // Releases arrive as wl_buffer.release events, so before concluding the host is
++    // holding everything, let anything already queued on the wire land.
++    wl_display_flush(backend->waylandState.display);
++    wl_display_dispatch_pending(backend->waylandState.display);
++
++    if (auto* slot = pick())
++        return slot;
++
++    // Shouldn't happen: commits are gated on the frame callback, which a host only sends
++    // after it has finished with the buffers behind it. If it does, painting over a buffer
++    // the host is still reading can tear one frame, whereas refusing to present stops the
++    // frame loop dead — take the tear.
++    if (!shmState.warnedNoFree) {
++        backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: host holds every wl_shm slot, reusing one (frames may tear)", name));
++        shmState.warnedNoFree = true;
++    }
++
++    shmState.lastSlot = (shmState.lastSlot + 1) % SHM_SLOTS;
++    auto& slot        = shmState.slots.at(shmState.lastSlot);
++
++    return slot.buffer ? &slot : nullptr;
++}
++
++// Copy the frame the consumer just rendered out of its GBM bo and into a wl_shm buffer,
++// then attach that to the host surface. Used when the host offers no dmabuf to import.
++bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D& size, uint32_t format) {
++    const size_t BPP = shmBytesPerPixel(format);
++    if (!BPP) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: shm presentation cannot handle format {}", name, fourccToName(format)));
++        return false;
++    }
++
++    if (!reconfigureSHMPool(size, format))
++        return false;
++
++    auto* slot = acquireSHMSlot();
++    if (!slot) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: no wl_shm slot to present into", name));
++        return false;
++    }
++
++    const size_t WIDTH  = (size_t)size.x;
++    const size_t HEIGHT = (size_t)size.y;
++
++    auto [src, srcFormat, srcLen] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
++
++    if (!src || !srcLen) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: failed to map the rendered buffer for shm presentation", name));
++        buffer->endDataPtr();
++        return false;
++    }
++
++    // THE stride: the one gbm_bo_map() reported, which beginDataPtr folds into its length
++    // as mapStride * height. Not the dmabuf attribute stride — WSL's d3d12 backend
++    // linearises into a staging copy with a pitch of its own, and copying rows at the
++    // attribute stride against that mapping skews the whole image diagonally.
++    const size_t SRCSTRIDE = srcLen / HEIGHT;
++
++    if (SRCSTRIDE < WIDTH * BPP) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: mapped stride {} is too small for {} pixels of {}", name, SRCSTRIDE, WIDTH, fourccToName(format)));
++        buffer->endDataPtr();
++        return false;
++    }
++
++    for (size_t y = 0; y < HEIGHT; ++y) {
++        memcpy(slot->data + (y * shmState.stride), src + (y * SRCSTRIDE), WIDTH * BPP);
++    }
++
++    buffer->endDataPtr();
++
++    slot->busy = true;
++
++    waylandState.surface->sendAttach(slot->buffer.get(), 0, 0);
++    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++
++    return true;
++}
++
+ void Aquamarine::CWaylandOutput::onFrameDone() {
+     // Mirrors DRM's handlePF: settle scheduler state, emit present, then emit frame
+     // via the scheduler signal. The loop self-limits — if the consumer doesn't
+@@ -942,6 +1197,13 @@ void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason)
+ }
+ 
+ Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {
++    // Only reachable outside shm mode, where the dmabuf global is a start() precondition —
++    // but this class exists solely to wrap a dmabuf import, so say so rather than fault.
++    if (!backend->waylandState.dmabuf) {
++        backend->backend->log(AQ_LOG_ERROR, "WaylandBuffer: no zwp_linux_dmabuf_v1 to import through");
++        return;
++    }
++
+     auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+ 
+     if (!params) {

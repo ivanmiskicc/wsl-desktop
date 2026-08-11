@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 09:44:50 +0200
+Subject: [PATCH 05/10] backend/wayland: allow starting without a host wl_seat
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A nested host is not required to expose a wl_seat. Headless and automation
+hosts (weston --backend=headless, CI compositors) advertise none at all
+because they have no input devices to hand out, and treating that as fatal
+costs the consumer its entire display over input it was never going to get.
+
+Nothing in the backend dereferences waylandState.seat outside initSeat():
+CWaylandKeyboard and CWaylandPointer are only ever constructed from the
+seat's capabilities event, and both the cursor path and the pointer-focus
+bookkeeping already guard on the resulting vectors being empty. So the seat
+is genuinely optional — warn about the missing input and keep going.
+---
+ src/backend/Wayland.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 93b22eb..69e00b4 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -149,7 +149,15 @@ bool Aquamarine::CWaylandBackend::start() {
+ 
+     wl_display_roundtrip(waylandState.display);
+ 
+-    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
++    // A host with no wl_seat is unusual but legal — a headless or automation host has no
++    // input devices to expose in the first place. Nothing below dereferences the seat:
++    // keyboards and pointers are only ever created from its capabilities event, and every
++    // use of the resulting vectors already handles them being empty. Refusing to start
++    // would cost the consumer its entire display over input it was never going to get.
++    if (!waylandState.seat)
++        backend->log(AQ_LOG_WARNING, "Wayland: host advertises no wl_seat, continuing without input");
++
++    if (!waylandState.xdg || !waylandState.compositor || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
+         backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols");
+         return false;
+     }

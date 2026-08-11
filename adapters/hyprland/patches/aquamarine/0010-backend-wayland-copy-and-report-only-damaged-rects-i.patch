@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 10:01:43 +0200
+Subject: [PATCH 10/10] backend/wayland: copy and report only damaged rects in
+ shm mode
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Shm presentation copied the whole frame and told the host the whole surface
+had changed. At 1280x720 that is 3.5MB of memcpy per frame; at 1080p it is
+8MB. Worse than the copy is what the full-surface damage does downstream:
+WSLg pipes Weston's output over RDP, so a caret blink or a single keystroke
+made it re-encode and resend the entire screen. Typing was visibly jittery
+for reasons that had nothing to do with typing.
+
+Consumers already report what changed — Hyprland has tracked damage for
+years — the backend just threw it away. Use it for both halves:
+
+  - Copy only the damaged rectangles out of the mapped bo.
+  - Send wl_surface.damage_buffer per rectangle instead of one INT32_MAX box.
+
+The two regions are deliberately not the same. Damage is relative to the
+frame the host is currently showing, but the slot being painted holds a
+frame from up to SHM_SLOTS commits ago, so it needs every rectangle it
+missed in between as well. Each slot carries that backlog: painting a slot
+clears its own and adds this frame's damage to the others. By induction a
+slot is byte-identical to the frame it was painted with, which is what makes
+it correct to report only this frame's damage to the host.
+
+A consumer that commits a buffer without setting the damage bit is treated
+as having changed everything, and a freshly built pool starts every slot
+fully stale, so the first frame into each is still a full copy.
+
+damage_buffer is wl_surface v4. Older hosts get wl_surface.damage, which is
+surface-local — equivalent here, since this surface never sets a buffer
+scale or transform.
+---
+ include/aquamarine/backend/Wayland.hpp |  4 +++
+ src/backend/Wayland.cpp                | 50 +++++++++++++++++++++++---
+ 2 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
+index 29dfc9a..28d77b3 100644
+--- a/include/aquamarine/backend/Wayland.hpp
++++ b/include/aquamarine/backend/Wayland.hpp
+@@ -66,6 +66,10 @@ namespace Aquamarine {
+             Hyprutils::Memory::CSharedPointer<CCWlBuffer> buffer;
+             uint8_t*                                      data = nullptr; // into shmState.data, never owned
+             bool                                          busy = false;   // attached, no wl_buffer.release yet
++            // Damage from the frames presented out of the other slots while this one sat
++            // out. Copying it on top of the current frame's damage is what brings this
++            // slot back up to date; see presentSHM.
++            Hyprutils::Math::CRegion missedDamage;
+         };
+ 
+         Hyprutils::Memory::CWeakPointer<CWaylandBackend>  backend;
+diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
+index 5a963ff..20c5e10 100644
+--- a/src/backend/Wayland.cpp
++++ b/src/backend/Wayland.cpp
+@@ -989,6 +989,8 @@ bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32
+         slot.buffer->setRelease([this, i](CCWlBuffer* r) { shmState.slots.at(i).busy = false; });
+         slot.data = shmState.data + (i * SLOTLEN);
+         slot.busy = false;
++        // Fresh storage holds nothing, so the first frame into each slot is a full copy.
++        slot.missedDamage = CRegion{0., 0., size.x, size.y};
+     }
+ 
+     shmState.lastSlot     = SHM_SLOTS - 1;
+@@ -1063,6 +1065,17 @@ bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D&
+     const size_t WIDTH  = (size_t)size.x;
+     const size_t HEIGHT = (size_t)size.y;
+ 
++    // What changed since the frame the host is showing. A consumer that commits a buffer
++    // without saying is treated as having changed everything.
++    CRegion frameDamage = (state->internalState.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) ? state->internalState.damage.copy() : CRegion{0., 0., size.x, size.y};
++    frameDamage.intersect(CRegion{0., 0., size.x, size.y});
++
++    // This slot last held some older frame, so bringing it up to date takes the damage it
++    // missed as well. Everything it missed plus everything that changed now is, by
++    // induction, exactly the set of pixels where it differs from the frame just rendered.
++    CRegion copyDamage = slot->missedDamage.copy();
++    copyDamage.add(frameDamage);
++
+     auto [src, srcFormat, srcLen] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
+ 
+     if (!src || !srcLen) {
+@@ -1083,16 +1096,45 @@ bool Aquamarine::CWaylandOutput::presentSHM(SP<IBuffer> buffer, const Vector2D&
+         return false;
+     }
+ 
+-    for (size_t y = 0; y < HEIGHT; ++y) {
+-        memcpy(slot->data + (y * shmState.stride), src + (y * SRCSTRIDE), WIDTH * BPP);
+-    }
++    copyDamage.forEachRect([&](const pixman_box32_t& rect) {
++        const size_t X    = std::clamp<size_t>(rect.x1, 0, WIDTH);
++        const size_t ROW  = (std::clamp<size_t>(rect.x2, X, WIDTH) - X) * BPP;
++        const size_t YEND = std::clamp<size_t>(rect.y2, 0, HEIGHT);
++
++        for (size_t y = std::clamp<size_t>(rect.y1, 0, HEIGHT); y < YEND; ++y) {
++            memcpy(slot->data + (y * shmState.stride) + (X * BPP), src + (y * SRCSTRIDE) + (X * BPP), ROW);
++        }
++    });
+ 
+     buffer->endDataPtr();
+ 
++    // This slot now matches the frame exactly, and every other slot has fallen one frame
++    // further behind.
++    slot->missedDamage.clear();
++    for (auto& other : shmState.slots) {
++        if (&other != slot)
++            other.missedDamage.add(frameDamage);
++    }
++
+     slot->busy = true;
+ 
+     waylandState.surface->sendAttach(slot->buffer.get(), 0, 0);
+-    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
++
++    // Report frameDamage, not copyDamage: the host is showing the previous frame, and this
++    // slot is now byte-identical to the current one, so what it has to re-read is exactly
++    // what changed between the two. Anything extra we copied to catch this slot up was
++    // already on screen. Over-reporting here is what makes a host re-encode and resend the
++    // whole screen for a single keystroke.
++    const bool BUFFERDAMAGE = waylandState.surface->version() >= 4;
++
++    frameDamage.forEachRect([this, BUFFERDAMAGE](const pixman_box32_t& rect) {
++        if (BUFFERDAMAGE)
++            waylandState.surface->sendDamageBuffer(rect.x1, rect.y1, rect.x2 - rect.x1, rect.y2 - rect.y1);
++        else
++            // Pre-v4 hosts only have surface-local damage. Buffer scale and transform are
++            // never set on this surface, so the two coordinate spaces coincide.
++            waylandState.surface->sendDamage(rect.x1, rect.y1, rect.x2 - rect.x1, rect.y2 - rect.y1);
++    });
+ 
+     return true;
+ }

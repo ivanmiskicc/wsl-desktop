@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ivan <145270370+ivanmiskicc@users.noreply.github.com>
+Date: Tue, 11 Aug 2026 09:45:55 +0200
+Subject: [PATCH 06/10] allocator/gbm: only request scanout for the DRM backend
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+GBM_BO_USE_SCANOUT asks the driver for a buffer a display controller can
+scan out of. Only the DRM backend ever puts a bo on a plane; a nested
+backend hands its buffers to a host compositor, which imports them like any
+other client buffer. So for Wayland and headless the flag is at best inert.
+
+On WSL it is worse than inert. Mesa's d3d12 gbm backend rejects scanout
+allocations outright, so gbm_bo_create() fails and the output gets no
+swapchain at all — the flag is the difference between a display and none.
+
+Consumers can't fix this at the call site: Hyprland (and anything else
+following the same pattern) sets .scanout = true on every output swapchain
+regardless of which backend owns the output, because from up there scanout
+is a property of "this is the buffer we present", not of the device. Gate
+it here, where the backend type is actually known.
+---
+ src/allocator/GBM.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/allocator/GBM.cpp b/src/allocator/GBM.cpp
+index 6f596b7..4a07d93 100644
+--- a/src/allocator/GBM.cpp
++++ b/src/allocator/GBM.cpp
+@@ -162,8 +162,16 @@ Aquamarine::CGBMBuffer::CGBMBuffer(const SAllocatorBufferParams& params, Hypruti
+         explicitModifiers = {DRM_FORMAT_MOD_LINEAR};
+     }
+ 
+-    uint32_t flags = GBM_BO_USE_RENDERING;
+-    if (params.scanout && !MULTIGPU)
++    // Only the DRM backend can actually put a bo on a plane. A nested backend hands its
++    // buffers to a host compositor instead, so GBM_BO_USE_SCANOUT buys it nothing and can
++    // cost it everything: WSL's d3d12 gbm backend refuses scanout allocations outright, so
++    // asking for a flag we can't use is the difference between a swapchain and no display.
++    // Consumers mark every output swapchain .scanout = true regardless of backend, so the
++    // check belongs here rather than at the call site.
++    const bool CANSCANOUT = swapchain->backendImpl->type() == AQ_BACKEND_DRM;
++
++    uint32_t   flags = GBM_BO_USE_RENDERING;
++    if (params.scanout && !MULTIGPU && CANSCANOUT)
+         flags |= GBM_BO_USE_SCANOUT;
+ 
+     uint64_t modifier = DRM_FORMAT_MOD_INVALID;
