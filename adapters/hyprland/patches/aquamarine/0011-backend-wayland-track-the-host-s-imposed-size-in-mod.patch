@@ -26,10 +26,17 @@ and then WSLg's fatal "xdg_surface has never been configured",
 silently killing the connection. Deferring modes[0]'s creation to the
 configure handlers keeps it empty for exactly as long as it was
 before this change.
+
+AQ_WAYLAND_MODE=WxH[@Hz] seeds that lazily-created default. It only
+ever matters on a host that declines to pick a size for us — any
+non-zero configure overwrites modes[0] through the handlers above,
+so the seed is strictly the pre-configure value, not an override. A
+spec that is not wholly WxH[@Hz] with positive numbers is refused
+whole, logged, and the built-in 1280x720@60 stands.
 ---
  include/aquamarine/backend/Wayland.hpp |  1 +
- src/backend/Wayland.cpp                | 47 ++++++++++++++++++++++----
- 2 files changed, 42 insertions(+), 6 deletions(-)
+ src/backend/Wayland.cpp                | 77 ++++++++++++++++++++++++--
+ 2 files changed, 72 insertions(+), 6 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
 index 4088d02..2b30efe 100644
@@ -44,10 +51,19 @@ index 4088d02..2b30efe 100644
          void                                              onEnter(Hyprutils::Memory::CSharedPointer<CCWlPointer> pointer, uint32_t serial);
  
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 44a36fe..802bc2c 100644
+index a58d4eb..89f6d33 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -676,10 +676,13 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -5,6 +5,8 @@
+ #include "Shared.hpp"
+ #include "FormatUtils.hpp"
+ #include <hyprutils/string/VarList.hpp>
++#include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <xf86drm.h>
+ #include <gbm.h>
+@@ -676,10 +678,13 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
  
          // A host is supposed to send the role configure first, but one that opens with a
          // bare xdg_surface.configure would otherwise leave configuredSize at 0x0, which is
@@ -64,7 +80,7 @@ index 44a36fe..802bc2c 100644
              waylandState.sizeDirty      = true;
          }
  
-@@ -704,14 +707,27 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -704,14 +709,27 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
  
      waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
          backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
@@ -95,7 +111,7 @@ index 44a36fe..802bc2c 100644
          // Record only. A role configure is half of a configure sequence; the
          // xdg_surface.configure that closes it carries the serial to ack, and the
          // consumer's reaction to a new size IS a synchronous render and commit. Announcing
-@@ -752,6 +768,25 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+@@ -752,6 +770,53 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
          waylandState.surface->sendDestroy();
  }
  
@@ -115,7 +131,35 @@ index 44a36fe..802bc2c 100644
 +    if (!modes.empty())
 +        return;
 +
-+    modes.emplace_back(makeShared<SOutputMode>(SOutputMode{.pixelSize = {1280, 720}, .refreshRate = 60000, .preferred = true}));
++    Vector2D     size    = {1280, 720};
++    unsigned int refresh = 60000;
++
++    // AQ_WAYLAND_MODE=WxH[@Hz] seeds that fallback. A SEED only: any host that configures a
++    // real, non-zero size overwrites modes[0] through the configure handlers above, so on a
++    // host with an opinion this env changes nothing. It matters on the ones without one — a
++    // "you choose" 0x0 configure lands exactly here, and 1280x720 is a guess at that point,
++    // not a measurement, while the caller (WSL's launcher) knows the real Windows display
++    // mode and can say so. Nothing partial is ever applied: a spec that isn't wholly
++    // WxH[@Hz] with positive numbers is refused whole and the built-in default stands.
++    if (const char* SPEC = getenv("AQ_WAYLAND_MODE"); SPEC && *SPEC) {
++        int    w = 0, h = 0, consumed = 0;
++        double hz    = 60.0;
++        bool   valid = false;
++
++        if (sscanf(SPEC, "%dx%d@%lf%n", &w, &h, &hz, &consumed) == 3)
++            valid = !SPEC[consumed] && w > 0 && h > 0 && hz > 0;
++        else if (sscanf(SPEC, "%dx%d%n", &w, &h, &consumed) == 2)
++            valid = !SPEC[consumed] && w > 0 && h > 0;
++
++        if (valid) {
++            size    = {(double)w, (double)h};
++            refresh = (unsigned int)std::lround(hz * 1000.0);
++        } else
++            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: AQ_WAYLAND_MODE=\"{}\" is not WxH[@Hz], ignoring it", name, SPEC));
++    }
++
++    backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: seeding modes[0] with {} @ {} mHz", name, size, refresh));
++    modes.emplace_back(makeShared<SOutputMode>(SOutputMode{.pixelSize = size, .refreshRate = refresh, .preferred = true}));
 +}
 +
  // Hand the consumer the size the host last configured us at, and kick a frame for it. The

@@ -102,7 +102,7 @@ index ca4d911..09a9990 100644
      auto a  = SP<CDRMDumbAllocator>(new CDRMDumbAllocator(drmfd_, backend_));
      a->self = a;
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 07be6d6..1ef41cd 100644
+index 7183e6a..6fcebd7 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -1,5 +1,6 @@
@@ -112,7 +112,7 @@ index 07be6d6..1ef41cd 100644
  #include <wayland.hpp>
  #include <xdg-shell.hpp>
  #include "Shared.hpp"
-@@ -99,6 +100,14 @@ Aquamarine::CWaylandBackend::~CWaylandBackend() {
+@@ -101,6 +102,14 @@ Aquamarine::CWaylandBackend::~CWaylandBackend() {
          waylandState.display = nullptr;
      }
  
@@ -127,7 +127,7 @@ index 07be6d6..1ef41cd 100644
      if (drmState.fd >= 0) {
          close(drmState.fd);
          drmState.fd = -1;
-@@ -205,6 +214,19 @@ bool Aquamarine::CWaylandBackend::start() {
+@@ -207,6 +216,19 @@ bool Aquamarine::CWaylandBackend::start() {
          }
      }
  
@@ -147,7 +147,7 @@ index 07be6d6..1ef41cd 100644
      dispatchEvents();
  
      createOutput();
-@@ -641,7 +663,15 @@ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
+@@ -643,7 +665,15 @@ SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
  }
  
  std::vector<SP<IAllocator>> Aquamarine::CWaylandBackend::getAllocators() {

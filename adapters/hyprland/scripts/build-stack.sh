@@ -28,9 +28,10 @@ set -euo pipefail
 # build/src checkout has no `wsl-desktop` branch yet, this script creates
 # one from the pinned tag and applies them with `git am`. If `wsl-desktop`
 # already exists, its checkout state is left alone (iteration mode) — this
-# script never resets or deletes it except under explicit --fresh. Today
-# both patches dirs are empty (only .gitkeep), so this is a clean no-op:
-# every project builds straight from its pinned-tag checkout.
+# script never resets or deletes it except under explicit --fresh. Both
+# patch dirs are populated (aquamarine: A1-A7 as 17 patches; hyprland:
+# H1-H4 as 4), so aquamarine and Hyprland build from a patched branch; the
+# other seven build straight from their pinned-tag checkout.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 

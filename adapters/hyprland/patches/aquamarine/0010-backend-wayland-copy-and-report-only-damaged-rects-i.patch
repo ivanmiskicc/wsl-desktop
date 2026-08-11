@@ -48,8 +48,8 @@ surface-local — equivalent here, since this surface never sets a buffer
 scale or transform.
 ---
  include/aquamarine/backend/Wayland.hpp |  4 ++
- src/backend/Wayland.cpp                | 76 +++++++++++++++++++++++---
- 2 files changed, 72 insertions(+), 8 deletions(-)
+ src/backend/Wayland.cpp                | 83 +++++++++++++++++++++++---
+ 2 files changed, 79 insertions(+), 8 deletions(-)
 
 diff --git a/include/aquamarine/backend/Wayland.hpp b/include/aquamarine/backend/Wayland.hpp
 index 63b9ab5..4088d02 100644
@@ -67,7 +67,7 @@ index 63b9ab5..4088d02 100644
  
          // What presentSHM managed to do with a frame. Most ways a copy can fail say
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 9e39833..44a36fe 100644
+index 9e39833..a58d4eb 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
 @@ -1009,6 +1009,8 @@ bool Aquamarine::CWaylandOutput::reconfigureSHMPool(const Vector2D& size, uint32
@@ -143,7 +143,7 @@ index 9e39833..44a36fe 100644
      }
  
      // THE stride: the one gbm_bo_map() reported. Not the dmabuf attribute stride — WSL's
-@@ -1125,19 +1156,48 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
+@@ -1125,19 +1156,55 @@ Aquamarine::CWaylandOutput::eSHMPresent Aquamarine::CWaylandOutput::presentSHM(S
              shmState.warnedCopyFail = true;
          }
          buffer->endDataPtr();
@@ -154,12 +154,19 @@ index 9e39833..44a36fe 100644
 -    for (size_t y = 0; y < HEIGHT; ++y) {
 -        memcpy(slot->data + (y * shmState.stride), src + (y * SRCSTRIDE), WIDTH * BPP);
 -    }
-+    copyDamage.forEachRect([&](const pixman_box32_t& rect) {
-+        const size_t X    = std::clamp<size_t>(rect.x1, 0, WIDTH);
-+        const size_t ROW  = (std::clamp<size_t>(rect.x2, X, WIDTH) - X) * BPP;
-+        const size_t YEND = std::clamp<size_t>(rect.y2, 0, HEIGHT);
++    // pixman_box32_t coordinates are int32_t and may legitimately be negative. Clamping
++    // them in SIGNED space is load-bearing: std::clamp<size_t> would convert a negative to
++    // a huge unsigned value FIRST and then clamp it to the high bound, turning a rect that
++    // starts off the left edge into one that starts at WIDTH. Clamp to the bounds as
++    // int32_t, and only then convert.
++    const int32_t W32 = (int32_t)WIDTH, H32 = (int32_t)HEIGHT;
 +
-+        for (size_t y = std::clamp<size_t>(rect.y1, 0, HEIGHT); y < YEND; ++y) {
++    copyDamage.forEachRect([&](const pixman_box32_t& rect) {
++        const size_t X    = (size_t)std::clamp<int32_t>(rect.x1, 0, W32);
++        const size_t ROW  = ((size_t)std::clamp<int32_t>(rect.x2, (int32_t)X, W32) - X) * BPP;
++        const size_t YEND = (size_t)std::clamp<int32_t>(rect.y2, 0, H32);
++
++        for (size_t y = (size_t)std::clamp<int32_t>(rect.y1, 0, H32); y < YEND; ++y) {
 +            memcpy(slot->data + (y * shmState.stride) + (X * BPP), src + (y * SRCSTRIDE) + (X * BPP), ROW);
 +        }
 +    });

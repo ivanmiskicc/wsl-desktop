@@ -47,10 +47,10 @@ setCursor() call.
  1 file changed, 82 insertions(+), 21 deletions(-)
 
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 1ef41cd..b31232c 100644
+index 6fcebd7..296ab74 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -81,6 +81,16 @@ static const std::vector<SDRMFormat> SHM_RENDER_FORMATS = {
+@@ -83,6 +83,16 @@ static const std::vector<SDRMFormat> SHM_RENDER_FORMATS = {
      SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {DRM_FORMAT_MOD_INVALID}},
  };
  
@@ -67,7 +67,7 @@ index 1ef41cd..b31232c 100644
  Aquamarine::CWaylandBackend::~CWaylandBackend() {
      outputs.clear();
      keyboards.clear();
-@@ -653,7 +663,7 @@ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
+@@ -655,7 +665,7 @@ std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
  
  std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getCursorFormats() {
      if (shmMode)
@@ -76,7 +76,7 @@ index 1ef41cd..b31232c 100644
  
      return dmabufFormats;
  }
-@@ -1427,14 +1437,6 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
+@@ -1464,14 +1474,6 @@ void Aquamarine::CWaylandOutput::onFrameDone() {
  }
  
  bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
@@ -91,7 +91,7 @@ index 1ef41cd..b31232c 100644
      if (!buffer) {
          cursorState.cursorBuffer.reset();
          cursorState.cursorWlBuffer.reset();
-@@ -1443,11 +1445,41 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1480,11 +1482,41 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
          return true;
      }
  
@@ -137,7 +137,7 @@ index 1ef41cd..b31232c 100644
          auto [pixelData, fmt, bufLen] = buffer->beginDataPtr(0);
  
          int fd = allocateSHMFile(bufLen);
-@@ -1473,19 +1505,28 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1510,19 +1542,28 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
              return false;
          }
  
@@ -169,7 +169,7 @@ index 1ef41cd..b31232c 100644
              return false;
          }
  
-@@ -1505,25 +1546,45 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
+@@ -1542,25 +1583,45 @@ bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBu
              backend->backend->log(AQ_LOG_ERROR,
                                    std::format("Output {}: zwp_linux_buffer_params_v1 bound at v{} has no create_immed, refusing a hardware cursor", name, params->version()));
              params->sendDestroy();

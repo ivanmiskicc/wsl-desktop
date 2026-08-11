@@ -117,10 +117,10 @@ index 2b30efe..84a19aa 100644
  
          // Presentation storage for CWaylandBackend::shmMode: one wl_shm pool carved into
 diff --git a/src/backend/Wayland.cpp b/src/backend/Wayland.cpp
-index 802bc2c..80a40ca 100644
+index 89f6d33..12ecc68 100644
 --- a/src/backend/Wayland.cpp
 +++ b/src/backend/Wayland.cpp
-@@ -650,6 +650,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -652,6 +652,15 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
          sched.frameReady.emit();
      });
  
@@ -136,7 +136,7 @@ index 802bc2c..80a40ca 100644
      waylandState.surface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
  
      if (!waylandState.surface->resource()) {
-@@ -708,6 +717,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -710,6 +719,22 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
      waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
          backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
  
@@ -159,7 +159,7 @@ index 802bc2c..80a40ca 100644
          // PROTOCOL: 0x0 means "you choose" — fall back to modes[0], never a hardcoded size.
          if (w == 0 || h == 0) {
              ensureDefaultMode();
-@@ -717,6 +742,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
+@@ -719,6 +744,10 @@ Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::
          }
  
          waylandState.configuredSize = {w, h};
@@ -170,7 +170,7 @@ index 802bc2c..80a40ca 100644
  
          // The preferred mode has to track the host, not the other way round: a consumer
          // whose monitor rule pins an exact size (rather than "preferred") searches modes for
-@@ -758,6 +787,8 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
+@@ -760,6 +789,8 @@ Aquamarine::CWaylandOutput::~CWaylandOutput() {
      events.destroy.emit();
      // frameIdle captures a raw this and may still be queued; pull it before we die.
      backend->backend->removeIdleEvent(frameIdle);
@@ -179,7 +179,7 @@ index 802bc2c..80a40ca 100644
      // Same reasoning for the shm slots' release listeners, which capture this too.
      destroySHMPool();
      if (waylandState.xdgToplevel)
-@@ -867,37 +898,134 @@ bool Aquamarine::CWaylandOutput::commit() {
+@@ -897,37 +928,134 @@ bool Aquamarine::CWaylandOutput::commit() {
          return true;
      }
  

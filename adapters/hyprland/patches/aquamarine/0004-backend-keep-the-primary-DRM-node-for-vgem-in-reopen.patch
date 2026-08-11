@@ -23,10 +23,10 @@ against an actual vgem device.
  1 file changed, 14 insertions(+)
 
 diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
-index 02f96af..0d7e482 100644
+index 71f8229..6e4daf7 100644
 --- a/src/backend/Backend.cpp
 +++ b/src/backend/Backend.cpp
-@@ -363,6 +363,20 @@ int Aquamarine::CBackend::reopenDRMNode(int drmFD, bool allowRenderNode) {
+@@ -368,6 +368,20 @@ int Aquamarine::CBackend::reopenDRMNode(int drmFD, bool allowRenderNode) {
          log(AQ_LOG_DEBUG, "reopenDRMNode: drmModeCreateLease failed, falling back to open");
      }
  
