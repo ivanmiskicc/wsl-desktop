@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# run-hyprland.sh — launch the built Hyprland ($PREFIX/bin/Hyprland) nested
+# on the parity rig's socket, with the WSLg-shaped diagnostic env, against a
+# scratch HOME regenerated fresh on every run. Never touches the real
+# ~/.config.
+#
+# Usage: run-hyprland.sh [--log <file>]
+#   --log <file>   capture Hyprland's stdout+stderr here (default:
+#                  build/rig/hyprland.log)
+#
+# Exit code is `timeout`'s: 124 means Hyprland was still running at the
+# timeout ("survived"); anything else (e.g. 134 = killed by SIGABRT) is how
+# it died. See docs/parity-rig.md for the recorded unpatched baseline.
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." >/dev/null 2>&1 && pwd)"
+
+RIG_DIR="${REPO_ROOT}/build/rig"
+SCRATCH_HOME="${RIG_DIR}/home"
+SOCKET_NAME="wsl-parity-0"
+RUN_TIMEOUT_SECS=10
+
+log() { echo "[run-hyprland] $*" >&2; }
+err() { echo "[run-hyprland] ERROR: $*" >&2; }
+
+usage() {
+  echo "Usage: $(basename -- "$0") [--log <file>]" >&2
+  exit 1
+}
+
+# generate_scratch_config <config_file> — trap 3 (docs/traps.md): hyprlang
+# silently drops a one-line `block { key = val }` (no config error, the
+# option just stays unset) — every block below is multi-line. No monitor
+# rule (headless has no real display to match against) and the startup logo
+# disabled, per the brief.
+generate_scratch_config() {
+  local config_file="$1"
+  rm -rf -- "${SCRATCH_HOME}"
+  mkdir -p -- "$(dirname -- "${config_file}")"
+  cat >"${config_file}" <<'EOF'
+debug {
+    disable_logs = false
+}
+
+misc {
+    disable_hyprland_logo = true
+}
+EOF
+}
+
+# Hyprland creates $XDG_RUNTIME_DIR/hypr/<hash> itself, keyed off
+# XDG_RUNTIME_DIR (not HOME) — so it lands in the REAL runtime dir even
+# though everything else about this run is scratch-homed. snapshot/sweep
+# bracket the run so only directories THIS run created get removed, never
+# anything that predates it (e.g. the live wayland-1 session's own hypr
+# runtime dir).
+snapshot_hypr_runtime_dirs() {
+  local hypr_dir="${XDG_RUNTIME_DIR}/hypr"
+  [[ -d "${hypr_dir}" ]] || return 0
+  find "${hypr_dir}" -mindepth 1 -maxdepth 1 -print
+}
+
+sweep_new_hypr_runtime_dirs() {
+  local before="$1" hypr_dir="${XDG_RUNTIME_DIR}/hypr" d
+  [[ -d "${hypr_dir}" ]] || return 0
+  while IFS= read -r d; do
+    [[ -n "${d}" ]] || continue
+    grep -qxF "${d}" <<<"${before}" && continue
+    log "cleaning up runtime dir left by this run: ${d}"
+    rm -rf -- "${d}"
+  done < <(find "${hypr_dir}" -mindepth 1 -maxdepth 1 -print)
+}
+
+main() {
+  local log_target="${RIG_DIR}/hyprland.log"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --log)
+        [[ $# -ge 2 ]] || usage
+        log_target="$2"
+        shift 2
+        ;;
+      *) usage ;;
+    esac
+  done
+
+  [[ -n "${XDG_RUNTIME_DIR:-}" ]] || { err "XDG_RUNTIME_DIR is not set"; exit 1; }
+  [[ -S "${XDG_RUNTIME_DIR}/${SOCKET_NAME}" ]] || {
+    err "rig socket ${XDG_RUNTIME_DIR}/${SOCKET_NAME} not found — start it first: tools/parity-rig/rig.sh start"
+    exit 1
+  }
+
+  # shellcheck source=adapters/hyprland/scripts/env.sh
+  source "${REPO_ROOT}/adapters/hyprland/scripts/env.sh"
+  [[ -x "${PREFIX}/bin/Hyprland" ]] || {
+    err "${PREFIX}/bin/Hyprland not found — build it first (adapters/hyprland/scripts/build-stack.sh)"
+    exit 1
+  }
+
+  local config_file="${SCRATCH_HOME}/.config/hypr/hyprland.conf"
+  generate_scratch_config "${config_file}"
+  mkdir -p -- "$(dirname -- "${log_target}")"
+
+  local before
+  before="$(snapshot_hypr_runtime_dirs)"
+
+  log "launching Hyprland (timeout ${RUN_TIMEOUT_SECS}s) — log: ${log_target}"
+
+  # HOME/XDG_CONFIG_HOME are the scratch home (never the real ~/.config;
+  # --config is also passed explicitly as a second, redundant guarantee of
+  # the same thing). XDG_RUNTIME_DIR is inherited as-is on purpose — that's
+  # where Wayland sockets live, including the rig's own. AQ_* are the
+  # WSLg-shaped diagnostic env this rig exists to reproduce.
+  # LIBGL_ALWAYS_SOFTWARE forces llvmpipe on THIS machine (it has a real
+  # GPU Mesa would otherwise happily use; WSL itself has no such path
+  # unless the launcher explicitly opts into d3d12). AQ_DRM_DEVICES is
+  # unset explicitly: this user isn't in the `video` group, so card1 isn't
+  # a usable fallback here either (global-constraints.md).
+  local status
+  if (
+    unset AQ_DRM_DEVICES
+    export HOME="${SCRATCH_HOME}"
+    export XDG_CONFIG_HOME="${SCRATCH_HOME}/.config"
+    export WAYLAND_DISPLAY="${SOCKET_NAME}"
+    export AQ_NO_KMS_REQUIREMENT=1
+    export AQ_FORCE_SHM=1
+    export LIBGL_ALWAYS_SOFTWARE=1
+    exec timeout --signal=TERM --kill-after=5 "${RUN_TIMEOUT_SECS}" \
+      "${PREFIX}/bin/Hyprland" --config "${config_file}"
+  ) >"${log_target}" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+
+  sweep_new_hypr_runtime_dirs "${before}"
+
+  if [[ "${status}" -eq 124 ]]; then
+    log "SURVIVED: still running after ${RUN_TIMEOUT_SECS}s (timeout sent TERM) — see ${log_target}"
+  else
+    log "DIED: exit status ${status} — see ${log_target}"
+  fi
+  exit "${status}"
+}
+
+main "$@"
