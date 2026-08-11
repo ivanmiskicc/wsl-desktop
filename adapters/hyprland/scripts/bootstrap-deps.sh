@@ -515,21 +515,39 @@ build_pugixml() {
 # 1.49's XML uses the `frozen` interface attribute, added to wayland core's
 # protocol.dtd only in wayland 1.25 (this machine has system wayland
 # 1.24.0). wayland-protocols' own meson build optionally self-generates
-# convenience enum headers by running `wayland-scanner --strict` against
-# every protocol XML for validation; with the older DTD that step hard-fails
-# on any 1.49 protocol using `frozen`, even though we don't need those
-# headers at all — Hyprland/aquamarine consume the *.xml files directly via
-# hyprwayland-scanner, never wayland-protocols' own generated headers.
+# convenience enum headers (installed to include/wayland-protocols/*-enum.h)
+# by running `wayland-scanner --strict enum-header` against every protocol
+# XML; with the older DTD, `--strict` hard-fails validating any 1.49
+# protocol using `frozen` (color-management-v1.xml, at least — confirmed by
+# direct testing).
 #
-# wayland-protocols' meson.build makes that generation conditional on
-# `dependency('wayland-scanner', ..., required: false).found()` (true only
-# when tests=false, which we pass) — so shadowing wayland-scanner with a
-# same-named but deliberately-too-old-to-match .pc file, first on
-# PKG_CONFIG_PATH for just this one configure call, makes the dependency
-# probe report "not found" and skips header generation entirely, leaving
-# the *.xml install + wayland-protocols.pc untouched. Building our own
-# newer libwayland/wayland-scanner just to satisfy this optional, unused
-# feature would be a much bigger (and unnecessary) dependency to take on.
+# Originally (this adapter's first consumer, Hyprland/aquamarine) that
+# generation step was skippable outright: Hyprland/aquamarine consume the
+# *.xml files directly via hyprwayland-scanner, never wayland-protocols' own
+# generated headers, so the fix here used to be shadowing wayland-scanner
+# with a deliberately-too-old-to-match .pc file to make wayland-protocols'
+# `dependency('wayland-scanner', ..., required: false).found()` check
+# report "not found" and skip the whole step. The wlroots adapter (task 2)
+# broke that assumption: wlroots 0.20.2's own public headers (e.g.
+# include/wlr/types/wlr_color_management_v1.h) directly
+# `#include <wayland-protocols/color-management-v1-enum.h>`, so these
+# headers are no longer optional/unused — without them in $PREFIX,
+# wlroots' build falls back to /usr/include/wayland-protocols' pre-existing
+# copy (from this machine's older, system-package wayland-protocols 1.48),
+# which lacks entries 1.49 added (e.g. windows_bt2100), producing an
+# internally-inconsistent generated header, and wlroots fails to compile.
+#
+# Fix: still shadow wayland-scanner (needed either way — dep_scanner.found()
+# has no other effect in wayland-protocols' meson.build than gating this one
+# step, so nothing else changes), but the shadow .pc's `wayland_scanner`
+# variable now points at a wrapper script that strips `--strict` and execs
+# the real wayland-scanner, instead of pointing nowhere via a fake
+# too-low version. Without `--strict` the same DTD check runs as a
+# non-fatal warning on stderr and still emits complete, correct output for
+# every protocol, `frozen` included — confirmed by direct testing. This
+# still doesn't require building our own newer libwayland/wayland-scanner
+# just to get a newer bundled DTD, which would be a much bigger dependency
+# to take on for one validation flag.
 # https://gitlab.freedesktop.org/wayland/wayland-protocols
 # ---------------------------------------------------------------------------
 
@@ -539,14 +557,35 @@ build_wayland_protocols() {
 
   local shim_dir="${DEPS_DIR}/wayland-protocols/scanner-shim"
   mkdir -p -- "${shim_dir}"
-  cat >"${shim_dir}/wayland-scanner.pc" <<'EOF'
-Name: Wayland Scanner (shadowed by wsl-desktop bootstrap-deps.sh)
-Description: intentionally-too-old shim so wayland-protocols' meson build skips its optional self-generated enum headers (see build_wayland_protocols comment in bootstrap-deps.sh)
-Version: 0.0.0
+
+  local real_scanner_version
+  real_scanner_version="$(wayland-scanner --version 2>&1 | awk '{print $2}')"
+  [[ -n "${real_scanner_version}" ]] || { err "wayland-protocols: couldn't parse 'wayland-scanner --version' output"; exit 1; }
+
+  local wrapper="${shim_dir}/wayland-scanner-nostrict"
+  cat >"${wrapper}" <<'WRAPEOF'
+#!/usr/bin/env bash
+# Strip --strict before exec'ing the real wayland-scanner — see
+# build_wayland_protocols's comment in bootstrap-deps.sh.
+set -euo pipefail
+args=()
+for arg in "$@"; do
+  [[ "${arg}" == "--strict" ]] && continue
+  args+=("${arg}")
+done
+exec wayland-scanner "${args[@]}"
+WRAPEOF
+  chmod +x -- "${wrapper}"
+
+  cat >"${shim_dir}/wayland-scanner.pc" <<EOF
+Name: Wayland Scanner (--strict stripped by wsl-desktop bootstrap-deps.sh)
+Description: wraps the real wayland-scanner (version ${real_scanner_version}) to drop --strict, so wayland-protocols' self-generated enum headers build against this machine's older DTD (see build_wayland_protocols comment in bootstrap-deps.sh)
+Version: ${real_scanner_version}
+wayland_scanner=${wrapper}
 EOF
 
   rm -rf -- "${build}"
-  log "wayland-protocols: meson setup (wayland-scanner shadowed)"
+  log "wayland-protocols: meson setup (wayland-scanner wrapped to drop --strict)"
   PKG_CONFIG_PATH="${shim_dir}:${PKG_CONFIG_PATH}" meson setup "${build}" "${src}" \
     --prefix="${PREFIX}" \
     --buildtype=release \
@@ -562,7 +601,13 @@ EOF
 # need_lua) gated on a version constraint rather than mere resolution: the
 # system package genuinely resolves via pkg-config (1.48), just one patch
 # release below the >=1.49 pin, so pc_need's plain `--exists` would wrongly
-# accept it.
+# accept it. Also checks a representative installed enum header
+# (xdg-shell-enum.h — a stable, always-generated protocol), not just the
+# pkg-config version: a $PREFIX build from before the wlroots adapter
+# (task 2) resolves the version fine but has no include/wayland-protocols/
+# at all (the old too-old-version scanner shim skipped that step
+# entirely), which must be detected as incomplete and rebuilt rather than
+# reported as already satisfied.
 need_wayland_protocols() {
   local v
 
@@ -573,17 +618,18 @@ need_wayland_protocols() {
     return
   fi
 
-  if pkg-config --exists 'wayland-protocols >= 1.49'; then
+  if pkg-config --exists 'wayland-protocols >= 1.49' && [[ -f "${PREFIX}/include/wayland-protocols/xdg-shell-enum.h" ]]; then
     v="$(pkg-config --modversion wayland-protocols)"
-    log "wayland-protocols: already built into \$PREFIX by a previous run (${v})"
+    log "wayland-protocols: already built into \$PREFIX by a previous run (${v}, enum headers present)"
     record wayland-protocols skipped
     return
   fi
 
-  log "wayland-protocols: no wayland-protocols>=1.49 resolvable via pkg-config, building"
+  log "wayland-protocols: no complete wayland-protocols>=1.49 (incl. enum headers) resolvable via pkg-config, building"
   build_wayland_protocols
 
   pkg-config --exists 'wayland-protocols >= 1.49' || { err "wayland-protocols: build_wayland_protocols completed but wayland-protocols>=1.49 still doesn't resolve"; exit 1; }
+  [[ -f "${PREFIX}/include/wayland-protocols/xdg-shell-enum.h" ]] || { err "wayland-protocols: build_wayland_protocols completed but ${PREFIX}/include/wayland-protocols/xdg-shell-enum.h is still missing"; exit 1; }
   v="$(pkg-config --modversion wayland-protocols)"
   log "wayland-protocols: built, now resolves (${v})"
   record wayland-protocols built
@@ -700,6 +746,36 @@ build_glslang() {
 }
 
 # ---------------------------------------------------------------------------
+# json-c 0.19 — cmake, ships its own pkg-config template
+# (json-c.pc.in -> json-c.pc). Needed by the wlroots/sway adapter: sway's
+# meson.build requires json-c>=0.13 for config parsing and IPC, and this
+# machine has no json-c package at all (not even an older system one).
+#
+# DISABLE_WERROR=ON for the same reason as libliftoff's -Dwerror=false
+# above: a newer host compiler emitting a warning upstream's CI never saw
+# must not turn into a hard failure. BUILD_APPS=OFF skips json-c's own
+# demo/test binaries (json_parse, etc.) — sway only links the library.
+# CMAKE_INSTALL_LIBDIR=lib for the same find_package/pkg-config-path
+# consistency reason as every other cmake dependency here.
+# https://github.com/json-c/json-c
+# ---------------------------------------------------------------------------
+
+build_json_c() {
+  local src="${DEPS_DIR}/json-c/src" build="${DEPS_DIR}/json-c/build"
+  git_shallow_clone "${src}" https://github.com/json-c/json-c.git json-c-0.19-20260627
+  rm -rf -- "${build}"
+  log "json-c: cmake configure"
+  cmake -S "${src}" -B "${build}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DDISABLE_WERROR=ON \
+    -DBUILD_APPS=OFF
+  log "json-c: cmake build + install"
+  cmake --build "${build}" -j"${JOBS}" --target install
+}
+
+# ---------------------------------------------------------------------------
 # need() { pkg-config --exists "$1" || build_"$2"; } pattern, generalized to
 # accept >1 pkg-config name (e.g. hyprgraphics wants libmagic, which is the
 # .pc name; xkbcommon-x11 is its own .pc distinct from base xkbcommon) and
@@ -752,6 +828,7 @@ main() {
   pc_need muparser build_muparser muparser
   pc_need lcms2 build_lcms2 lcms2
   pc_need libeis-1.0 build_libei libeis-1.0
+  pc_need json-c build_json_c json-c
 
   if PATH="${SYSTEM_PATH}" glaze_found "${SYSTEM_CMAKE_PREFIX_PATH}"; then
     log "glaze: system package satisfies find_package(glaze)"
