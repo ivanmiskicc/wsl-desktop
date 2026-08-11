@@ -25,15 +25,28 @@ renderHWCursorBuffer call instead of once. Introduced usingCpuBuffer,
 which reflects the allocator actually obtained, and compare against that
 instead; the mismatch now resolves after the first (re)build like it
 does everywhere else.
+
+Fix round 1 (review): the CPU-vs-GPU write-path branch further down the
+same function still gated on the raw shouldUseCpuBuffer intent instead of
+usingCpuBuffer -- the identical intent-vs-achieved pattern just fixed one
+scope up, left unfixed right next to it. On a backend with no DRM_DUMB
+allocator, this meant still attempting a CPU write (beginDataPtr ->
+gbm_bo_map) against a buffer that never reported CPU-mapping capability,
+instead of falling through to the ordinary GPU-rendered path -- the same
+path already used, and already well-exercised, whenever cursor:use_cpu_buffer
+isn't requested at all. Swapped the one remaining shouldUseCpuBuffer
+reference to usingCpuBuffer; no other use of shouldUseCpuBuffer remains
+in the function besides its own declaration and usingCpuBuffer's own
+resolution.
 ---
- src/pointer/PointerManager.cpp | 40 ++++++++++++++++++++++++++++------
- 1 file changed, 33 insertions(+), 7 deletions(-)
+ src/pointer/PointerManager.cpp | 45 ++++++++++++++++++++++++++++------
+ 1 file changed, 37 insertions(+), 8 deletions(-)
 
 diff --git a/src/pointer/PointerManager.cpp b/src/pointer/PointerManager.cpp
-index e3e81afe..84affc3c 100644
+index e3e81afe..78ab12c8 100644
 --- a/src/pointer/PointerManager.cpp
 +++ b/src/pointer/PointerManager.cpp
-@@ -457,13 +457,34 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
+@@ -457,13 +457,37 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
      } else
          maxSize = cursorSize;
  
@@ -47,7 +60,10 @@ index e3e81afe..84affc3c 100644
 +    // gbm" and rebuild the cursor swapchain -- allocator, buffers, everything -- from
 +    // scratch. usingCpuBuffer instead reflects what we actually got, so the mismatch
 +    // resolves after the first (re)build, the same as on a backend that always has a dumb
-+    // allocator.
++    // allocator. Used below for the same reason everywhere it appears in this function,
++    // including the CPU-vs-GPU write-path branch further down: raw intent isn't reality, and
++    // conflating them there would mean attempting a CPU write (beginDataPtr/gbm_bo_map)
++    // against a buffer that never actually reported CPU-mapping capability.
 +    bool usingCpuBuffer = false;
 +    if (shouldUseCpuBuffer) {
 +        for (const auto& a : state->monitor->m_output->getBackend()->getAllocators()) {
@@ -71,7 +87,7 @@ index e3e81afe..84affc3c 100644
                  for (const auto& a : state->monitor->m_output->getBackend()->getAllocators()) {
                      if (a->type() == Aquamarine::AQ_ALLOCATOR_TYPE_DRM_DUMB) {
                          allocator = a;
-@@ -483,10 +504,15 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
+@@ -483,10 +507,15 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
          options.scanout  = true;
          options.cursor   = true;
          options.multigpu = state->monitor->isMultiGPU();
@@ -91,3 +107,12 @@ index e3e81afe..84affc3c 100644
  
          if (!state->monitor->m_cursorSwapchain->reconfigure(options)) {
              Log::logger->log(Log::TRACE, "Failed to reconfigure cursor swapchain");
+@@ -508,7 +537,7 @@ SP<Aquamarine::IBuffer> CPointerManager::renderHWCursorBuffer(SP<CPointerManager
+         return nullptr;
+     }
+ 
+-    if (shouldUseCpuBuffer) {
++    if (usingCpuBuffer) {
+         // get the texture data if available.
+         auto texData = texture->dataCopy();
+         if (texData.empty()) {
