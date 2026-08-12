@@ -1,0 +1,963 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# xwayland-wsl — the wsl-desktop launcher for the x11shim family: a ROOTFUL
+# Xwayland started as one more client of the Wayland session you are already
+# in, plus the session command you name, running inside it.
+#
+# Installed by users to ~/.local/bin alongside wsl-common.sh (which this
+# sources from beside itself, same as the other two launchers). Named
+# `xwayland-wsl` deliberately: never `Xwayland`, never `xwayland`. See
+# refuse_self_exec in wsl-common.sh and step 2 below for what a misnamed
+# install would otherwise do.
+#
+# This family is a LAYER ON TOP of a working Hyprland (or any Wayland)
+# session, not an alternative to one. It starts an X server and hands it to
+# a session command YOU name; it ships no window manager, no desktop
+# environment and no X11 rice, and nothing it does outlives it.
+#
+# ---------------------------------------------------------------------------
+# WHAT THIS DOES NOT DO: TAKE OVER THE SESSION'S DISPLAY
+# ---------------------------------------------------------------------------
+#
+# The obvious implementation — hand Xwayland `-displayfd` and let it pick a
+# number — silently STEALS the display of the X server your Wayland session
+# already runs. Measured, on this project's rig, with both servers up
+# (.superpowers/sdd/2026-08-12-x11shim-adapter-v1/task2-evidence/
+# 60-display-number-forensics.txt):
+#
+#   * a rootful Xwayland writes NO /tmp/.X<N>-lock and consults nobody
+#     else's, so the lock protocol Xorg and Hyprland use protects nothing
+#     from it;
+#   * Xtrans UNLINKS an existing pathname socket before binding its own, so
+#     /tmp/.X11-unix/X<N> simply changes owner;
+#   * the previous server keeps listening on a socket no client can reach by
+#     name any more — it is orphaned, not stopped, and the failure is
+#     silent on both sides.
+#
+# The one thing that does protect a display is an ABSTRACT socket
+# (`@/tmp/.X11-unix/X<N>`): it lives in the kernel's abstract namespace,
+# cannot be unlinked, and makes a second bind fail with EADDRINUSE. That is
+# why the scan below treats abstract sockets as the load-bearing probe, and
+# lock files as the weakest of the three signals.
+#
+# So this launcher SCANS for a genuinely free display number, passes it
+# EXPLICITLY as Xwayland's first positional argument, and asserts after
+# startup that the socket really is ours. Your session's own X11 keeps
+# working: its rootless Xwayland keeps its display, and only the session
+# command started here ever sees DISPLAY=:<the number we took>.
+#
+# ---------------------------------------------------------------------------
+# ARGV IS A LAW (plan §Global Constraints, as amended by the free-scan
+# ruling in this family's ledger)
+# ---------------------------------------------------------------------------
+#
+#   :<N> -displayfd 1 -shm -noreset -geometry <WxH> -auth <cookie file>
+#
+#   * `:<N>` FIRST and explicit — see above.
+#   * `-displayfd` stays as the readiness barrier (the server writes the
+#     display number back once its sockets are up), which is race-free and
+#     upstream. It is NOT how the number is chosen any more.
+#   * `-shm` forces Xwayland's own upstream software-buffer path. On WSLg
+#     the main device is vgem, and glamor dies on the first
+#     wl_surface.attach against it — the same wall
+#     adapters/hyprland/patches/hyprland/0003-feat-xwayland-spawn-Xwayland-
+#     with-shm-unconditionall.patch already hit one layer up.
+#   * `-geometry WxH`, NEVER `-fullscreen`. Measured both ways (task2-
+#     evidence/71-caseE-fullscreen.txt vs 71-caseE-geometry.txt):
+#     `-fullscreen` pins the X screen at Xwayland's default 640x480 and
+#     stretches it with a wp_viewport, and comes up in Hyprland's
+#     `fullscreen: 2` state, so a fullscreen rule TOGGLES IT OFF.
+#     `-geometry` resizes the X screen for real on every
+#     xdg_toplevel.configure, with zero viewport requests.
+#   * NEVER `-rootful` — not a flag; `Xwayland -rootful` exits 1
+#     (task1-evidence/xwayland-rootful.txt). Rootful is the ABSENCE of
+#     `-rootless`.
+#   * NEVER `-ac` (turning off access control to dodge a cookie problem is a
+#     security regression, not a fix), NEVER `-glamor` (v2, and incompatible
+#     with -shm).
+#
+# ---------------------------------------------------------------------------
+# IDENTITY LAW
+# ---------------------------------------------------------------------------
+#
+# Three processes on a live box can share the /usr/bin/Xwayland exe path:
+# WSLg's own, the session compositor's rootless one, and ours. So nothing
+# here is ever signalled by name (docs/traps.md #5). A pid is ours only if
+# ALL of: it is the pid we forked ourselves (a backgrounded subshell that
+# `exec`s, so `$!` IS the server — docs/traps.md #12, no `timeout` wrapper
+# anywhere near it), AND its exe realpath is the binary we launched, AND its
+# /proc/<pid>/cmdline carries THIS RUN's `-auth <path>`, AND it does not
+# carry `-rootless`. The `-auth` path is the necessary discriminator:
+# `-displayfd` alone discriminates nothing, because the session
+# compositor's own rootless Xwayland carries `-displayfd` too (measured:
+# `Xwayland :1 -rootless -core -listenfd 35 -listenfd 36 -displayfd 49 -wm
+# 46 -shm`, task2-evidence/60-).
+#
+# ---------------------------------------------------------------------------
+# DRY-RUN CONTRACT (WSLDESK_DRY_RUN=1)
+# ---------------------------------------------------------------------------
+#
+# Identical in shape to the other two launchers, because
+# tests/launcher-x11shim-dryrun.sh parses it: every env var this would
+# export is printed to stdout as `EXPORT name=value`, every side effect as
+# `ACTION <description>`, diagnostics stay on stderr, nothing
+# side-effectful happens, exit 0.
+#
+# The DECISION logic still runs for real (the free-display scan reads
+# /proc/net/unix and lists /tmp/.X11-unix; both are reads, and a dry run
+# that guessed a display number would be announcing an argv the real run
+# would not use). The test hooks below are what make that deterministic
+# under test.
+#
+# Precondition failures are refused identically in dry-run and real runs,
+# for the same reason the sway launcher gives: a broken environment or a
+# broken install is not a side effect being simulated. Those are: no
+# WAYLAND_DISPLAY, no XDG_RUNTIME_DIR, a malformed WSLDESK_X11_GEOMETRY, a
+# self-referential session command or X server binary, running inside a
+# session this launcher already started, and finding no free display.
+#
+# ---------------------------------------------------------------------------
+# Env vars
+# ---------------------------------------------------------------------------
+#
+#   WSLDESK_X11_SESSION=<cmd>   session command when none is passed as an
+#                               argument (run with `bash -c`). With neither,
+#                               the server comes up bare and this prints
+#                               exactly what to run against it.
+#   WSLDESK_X11_GEOMETRY=WxH    initial X screen size (default 1280x720).
+#   WSLDESK_DRY_RUN=1           dry-run contract, see above.
+#
+# DISPLAY and XAUTHORITY are X11's own names and are exported for the
+# session's children; there is no WSLDESK_-prefixed alias for either. This
+# launcher sets NO AQ_* and NO HYPRLAND_* variable — it only READS
+# HYPRLAND_INSTANCE_SIGNATURE, to find out whether its host is a Hyprland it
+# can hand a window rule to.
+#
+# Test-only hooks (tests/launcher-x11shim-dryrun.sh; never for real use):
+#   WSLDESK_TEST_XWAYLAND=<path>       the X server binary to launch
+#   WSLDESK_TEST_X11DIR=<path>         stand in for /tmp/.X11-unix (the same
+#                                      hook name the hyprland launcher
+#                                      already uses for that directory).
+#                                      Lock files are looked for beside it,
+#                                      as they are in the real layout
+#                                      (/tmp/.X11-unix and /tmp/.X<N>-lock
+#                                      are siblings).
+#   WSLDESK_TEST_PROC_NET_UNIX=<path>  stand in for /proc/net/unix
+#
+# ---------------------------------------------------------------------------
+# Two deliberate departures from the plan's Task 3 step list, both reported
+# to the controller rather than made quietly:
+#
+#  1. The plan's step 2 says "refuse if $DISPLAY already points at a live
+#     server this launcher did not start". Under the no-takeover ruling that
+#     refusal would fire on every normal run: a WSLg session ALWAYS has a
+#     live DISPLAY (WSLg's own :0, and the session compositor's rootless
+#     Xwayland on top of it), and leaving those alone is now the whole
+#     point. What survives of it here is the narrow half that is still a
+#     real mistake: refusing to nest inside a session THIS launcher started
+#     (step 2), plus one stderr line saying what the pre-existing DISPLAY
+#     was and that it is untouched.
+#  2. The plan orders the window rule (its step 6) after the server is up.
+#     Hyprland matches window rules when a window is MAPPED, so a rule
+#     registered after our toplevel already exists does nothing for it, and
+#     the alternative — dispatching fullscreen at a live window — is a
+#     TOGGLE, i.e. the exact trap that made `-fullscreen` unshippable. So
+#     the rule is registered BEFORE the server starts, and the launcher
+#     dispatches nothing.
+
+# ---------------------------------------------------------------------------
+# Shared plumbing
+# ---------------------------------------------------------------------------
+
+WSLDESK_LOG_TAG="xwayland-wsl" # log()/err() prefix, read by wsl-common.sh
+
+WSLDESK_LAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+if [[ ! -r "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh" ]]; then
+  echo "[xwayland-wsl] ERROR: wsl-common.sh is not next to this launcher (looked in '${WSLDESK_LAUNCHER_DIR}')." >&2
+  echo "[xwayland-wsl] ERROR: the two files install together — install them into the same directory." >&2
+  exit 1
+fi
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=wsl-common.sh
+source "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+XWAYLAND_BIN="${WSLDESK_TEST_XWAYLAND:-/usr/bin/Xwayland}"
+
+# The socket directory. This launcher only ever READS it — converging the
+# WSLg layouts where it is a symlink, a read-only mount or the wrong mode is
+# the Hyprland launcher's step 3, and it has already run by the time anyone
+# reaches this one (the x11shim family is a layer on top of that install, not
+# an alternative to it). If it is still unwritable when we get here, the X
+# server says so in its own words and this launcher reports the failure
+# rather than reaching for sudo.
+X11_UNIX="${WSLDESK_TEST_X11DIR:-/tmp/.X11-unix}"
+# /tmp/.X11-unix/X<N> and /tmp/.X<N>-lock are siblings in the real layout,
+# so the lock directory is the socket directory's parent — which keeps
+# WSLDESK_TEST_X11DIR a single hook for both halves of the scan.
+LOCK_DIR="$(dirname -- "${X11_UNIX}")"
+PROC_NET_UNIX="${WSLDESK_TEST_PROC_NET_UNIX:-/proc/net/unix}"
+
+# How far the scan looks. Display numbers 0-63 are the classic X range;
+# stopping at 32 is far past anything a desktop uses (gdm's own servers land
+# at :1024+) and keeps a pathological /proc/net/unix from turning the scan
+# into a long loop. Running out is a refusal, never a fallback to a guess.
+DISPLAY_SCAN_MAX=32
+
+# The initial X screen size. TRANSIENT by design: with `-geometry` (never
+# `-fullscreen`) the X screen resizes for real on every
+# xdg_toplevel.configure once the toplevel is mapped, so whatever the
+# compositor does with the window a moment later is what the session
+# actually gets — measured in task2-evidence/71-caseE-geometry.txt, where an
+# 800x600 start became 640x360 (the compositor's logical output, 1:1) the
+# moment a fullscreen rule applied. It is deliberately NOT queried from the
+# Windows host: that query exists for compositors that must be told their
+# output mode, and here it would be an extra failure mode buying a value
+# that is overwritten seconds later. WSLDESK_X11_GEOMETRY overrides it for
+# anyone who wants a specific starting size.
+DEFAULT_GEOMETRY="1280x720"
+
+# Where the keymap lives once installed. This family layers on top of the
+# Hyprland adapter, whose install step copies integration/keymap/
+# wsl-keymap.xkb here (docs/install-wsl.md step 8), so the same copy serves
+# both: the compositor loads it with input:kb_file, and step 7 below only
+# reaches for it if the X server did not receive it from the compositor.
+KEYMAP_FILE="${HOME}/.config/hypr/wsl-keymap.xkb"
+
+# The X keycode the Windows-side Super-key router's F24 arrives on, and the
+# keysym our keymap binds to it (integration/keymap/wsl-keymap.xkb:
+# `key <FK24> { [ Super_L ] };`). Step 7 probes for exactly this pairing.
+KEYMAP_PROBE_KEYSYM="Super_L"
+
+# The window rule handed to a Hyprland host.
+#
+# Match on CLASS, never title: app_id is the compile-time constant
+# `org.freedesktop.Xwayland` in the stock binary, while the title is built
+# from the format string `Xwayland on :%s%s` and embeds the runtime display
+# number — both verified against the binary's own strings, and cross-checked
+# against the wire log and hyprctl, in
+# task2-evidence/72-task4-window-rule-source.txt.
+#
+# The SYNTAX is "windowrule v3", not the `fullscreen, class:^(...)$` form
+# every older example uses. Hyprland 0.56.2 (the version this project
+# builds) parses a windowrule value as comma-separated `<field> <value>`
+# pairs — `match:<prop> <regex>` for matchers, `<effect> <value>` for
+# effects (src/config/legacy/ConfigManager.cpp handleWindowrule) — and
+# answers the old one-liner with "invalid field fullscreen: missing a
+# value". Asked of a live 0.56.2 instance rather than assumed, with the old
+# form kept as the control:
+# task3-evidence/15-windowrule-syntax.txt. `windowrulev2` is a hard error in
+# this version and must never appear anywhere in this project.
+#
+# A rule matching no window is invisible until a real Windows box, which is
+# why this string is mutation-tested in tests/launcher-x11shim-dryrun.sh.
+WINDOW_RULE='match:class ^(org\.freedesktop\.Xwayland)$, fullscreen 1'
+
+# Readiness and shutdown budgets, in 100ms ticks.
+READY_TICKS=100  # 10s for the server to report its display number
+TERM_TICKS=50    # 5s for it to honour a TERM before a KILL
+
+AUTH_FILE=""
+DISPLAY_FD_FILE=""
+DISPLAY_NUM=""
+XWAYLAND_REAL=""
+SERVER_PID=""
+SESSION_PID=""
+SCAN_TRAIL=""
+
+# ---------------------------------------------------------------------------
+# Identity (see IDENTITY LAW in the header)
+# ---------------------------------------------------------------------------
+
+# cmdline_of <pid> — /proc/<pid>/cmdline as a space-delimited string with a
+# leading AND trailing space, so a caller can match a whole argument with a
+# " -flag " pattern and never half-match a longer one.
+cmdline_of() {
+  local pid="$1" raw
+  raw="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
+  printf ' %s ' "${raw}"
+}
+
+is_our_xwayland() {
+  local pid="$1" exe cmd
+  [[ -n "${pid}" && -n "${AUTH_FILE}" && -n "${XWAYLAND_REAL}" ]] || return 1
+  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  [[ -n "${exe}" && "${exe}" == "${XWAYLAND_REAL}" ]] || return 1
+  cmd="$(cmdline_of "${pid}")"
+  [[ "${cmd}" == *" -auth ${AUTH_FILE} "* ]] || return 1
+  [[ "${cmd}" != *" -rootless "* ]] || return 1
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# The free-display scan
+# ---------------------------------------------------------------------------
+
+# proc_x_sockets — every display number /proc/net/unix says is in use, one
+# `<number> <kind>` pair per line.
+#
+# /proc/net/unix rather than `ss`: it is the kernel's own file, needs no
+# package (iproute2 is not guaranteed on a minimal WSL rootfs), and carries
+# exactly what this needs — the bind path (field 8) of every unix socket,
+# including ABSTRACT ones, which are printed with a leading `@`. `ss -x`
+# shows the same sockets; it just asks the kernel a different way.
+#
+# Three shapes count as "in use", and all three are conservative on purpose
+# — this never has to be right about WHY a number is busy, only that it must
+# not be taken:
+#   @<dir>/X<N>   abstract socket   — the load-bearing probe (unlinkable
+#                                     paths are what let a takeover happen;
+#                                     an abstract socket is the one thing
+#                                     that makes a second bind fail)
+#   <dir>/X<N>    pathname socket   — including one whose directory entry
+#                                     has since been replaced: the orphaned
+#                                     server still holds the bind, and this
+#                                     is how we avoid landing on top of it
+#   <dir>/X<N>_   pathname socket   — wlroots/Hyprland rootless Xwayland
+#                                     listens on a second `X<N>_` socket
+#                                     (Server.cpp's -listenfd pair)
+proc_x_sockets() {
+  [[ -r "${PROC_NET_UNIX}" ]] || return 0
+  awk -v dir="${X11_UNIX}" '
+    NR > 1 {
+      path = $8
+      if (path == "") next
+      abstract = (substr(path, 1, 1) == "@")
+      if (abstract) path = substr(path, 2)
+      prefix = dir "/X"
+      if (index(path, prefix) != 1) next
+      num = substr(path, length(prefix) + 1)
+      sub(/_$/, "", num)
+      if (num ~ /^[0-9]+$/)
+        printf "%s %s\n", num, (abstract ? "abstract-socket" : "listening-pathname-socket")
+    }
+  ' "${PROC_NET_UNIX}" 2>/dev/null || true
+}
+
+# display_taken_reason <n> — prints why display :<n> is unavailable, or
+# nothing at all if it is free. Order is strongest signal first.
+display_taken_reason() {
+  local n="$1" num kind weaker=""
+  while read -r num kind; do
+    [[ "${num}" == "${n}" ]] || continue
+    # A live server usually holds BOTH an abstract and a pathname socket on
+    # its number, and /proc/net/unix lists them in whatever order the kernel
+    # happens to hold them — this machine's :0 lists the pathname one first.
+    # Name the abstract socket whenever there is one: it is the signal that
+    # actually protects the display (a pathname socket can be unlinked and
+    # rebound out from under its owner; an abstract one cannot), so a trail
+    # that reported the weaker reason would understate why we skipped it.
+    if [[ "${kind}" == "abstract-socket" ]]; then
+      printf '%s' "${kind}"
+      return 0
+    fi
+    weaker="${kind}"
+  done <<<"${PROC_X_SOCKETS}"
+  if [[ -n "${weaker}" ]]; then
+    printf '%s' "${weaker}"
+    return 0
+  fi
+
+  if [[ -e "${X11_UNIX}/X${n}" ]]; then
+    printf 'socket file %s' "${X11_UNIX}/X${n}"
+    return 0
+  fi
+  if [[ -e "${X11_UNIX}/X${n}_" ]]; then
+    printf 'socket file %s' "${X11_UNIX}/X${n}_"
+    return 0
+  fi
+  if [[ -e "${LOCK_DIR}/.X${n}-lock" ]]; then
+    printf 'lock file %s' "${LOCK_DIR}/.X${n}-lock"
+    return 0
+  fi
+  return 0
+}
+
+# find_free_display — sets RESULT_DISPLAY_NUM to the lowest display number
+# free on all three checks, and SCAN_TRAIL to the human-readable trail that
+# gets printed (ruling: no silent numbers).
+#
+# A missing or unreadable /proc/net/unix is a REFUSAL, not a degraded run:
+# without it the abstract-socket probe is gone, and the abstract socket is
+# the only signal that reliably tells a live server from a leftover file.
+# Continuing on the two weak signals alone is exactly how the takeover this
+# launcher exists to avoid would happen.
+RESULT_DISPLAY_NUM=""
+PROC_X_SOCKETS=""
+
+find_free_display() {
+  if [[ ! -r "${PROC_NET_UNIX}" ]]; then
+    err "${PROC_NET_UNIX} is not readable, so the abstract-socket probe cannot run."
+    err "That probe is the only reliable way to tell a live X server from a leftover socket file, and without it this launcher could take a display number another server is still serving."
+    err "Refusing to guess."
+    exit 1
+  fi
+  PROC_X_SOCKETS="$(proc_x_sockets)"
+
+  local n reason trail=""
+  for ((n = 0; n <= DISPLAY_SCAN_MAX; n++)); do
+    reason="$(display_taken_reason "${n}")"
+    if [[ -z "${reason}" ]]; then
+      RESULT_DISPLAY_NUM="${n}"
+      SCAN_TRAIL="${trail}:${n} free"
+      return 0
+    fi
+    trail+=":${n} taken (${reason}), "
+  done
+
+  err "no free X display number in :0-:${DISPLAY_SCAN_MAX} — every one of them has a socket or a lock."
+  err "scan: ${trail%, }"
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Post-start assertion: the socket at :<N> is really OURS
+# ---------------------------------------------------------------------------
+
+# our_socket_inodes <pid> — the socket inodes held by a process we own,
+# read from its own /proc/<pid>/fd. Only ever called for the server we
+# forked, which is why reading another user's fds never comes up.
+our_socket_inodes() {
+  local pid="$1" fd target
+  for fd in "/proc/${pid}/fd/"*; do
+    target="$(readlink -- "${fd}" 2>/dev/null || true)"
+    [[ "${target}" =~ ^socket:\[([0-9]+)\]$ ]] || continue
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  done
+}
+
+# inodes_bound_at <path> — every socket inode bound at exactly <path> in
+# /proc/net/unix (there can be more than one: a takeover leaves the
+# displaced server's bind in place under the same name).
+inodes_bound_at() {
+  local path="$1"
+  awk -v want="${path}" 'NR > 1 && $8 == want { print $7 }' "${PROC_NET_UNIX}" 2>/dev/null || true
+}
+
+# assert_socket_is_ours <n> <pid> — the ruling's post-start assertion. Not
+# fatal: by the time this runs the server is up and the session is about to
+# start, and a wrong answer here is something the user must be TOLD, loudly,
+# not something to tear a working session down over. It has never fired in
+# testing; if it ever does, the message is the evidence.
+assert_socket_is_ours() {
+  local n="$1" pid="$2"
+  local sock="${X11_UNIX}/X${n}"
+  local ours="" theirs="" inode
+
+  local -a our_inodes=()
+  mapfile -t our_inodes < <(our_socket_inodes "${pid}")
+
+  while read -r inode; do
+    [[ -n "${inode}" ]] || continue
+    if printf '%s\n' "${our_inodes[@]}" | grep -qxF "${inode}"; then
+      ours="${inode}"
+    else
+      theirs+="${inode} "
+    fi
+  done < <(inodes_bound_at "${sock}")
+
+  if [[ -z "${ours}" ]]; then
+    err "the socket ${sock} is NOT held by our own X server (pid ${pid}) — something else bound it between the scan and now."
+    err "Clients pointed at :${n} may reach that other server instead. Nothing has been signalled; investigate before trusting this session."
+    return 0
+  fi
+  if [[ -n "${theirs}" ]]; then
+    err "another process is also bound to ${sock} (socket inode(s) ${theirs% }) alongside ours (${ours}) — :${n} is contested."
+    return 0
+  fi
+
+  local abstract=""
+  abstract="$(inodes_bound_at "@${sock}" | head -1)"
+  if [[ -n "${abstract}" ]]; then
+    log "display :${n} is ours: ${sock} (socket inode ${ours}) and the abstract socket @${sock} (inode ${abstract}), both held by pid ${pid} — while this runs, nothing else can take :${n}."
+  else
+    log "display :${n} is ours: ${sock} (socket inode ${ours}), held by pid ${pid}."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup — nothing this launcher started outlives it, and nothing it did
+# not start is ever signalled.
+# ---------------------------------------------------------------------------
+
+# remove_own_x_socket — the backstop for a socket Xwayland did not remove
+# itself. Two conditions, both required: nothing is bound at that path any
+# more (so it cannot be a live server's), and we own the file. A socket that
+# fails either test is left exactly where it is and named in a log line.
+remove_own_x_socket() {
+  local n="${DISPLAY_NUM}"
+  [[ -n "${n}" ]] || return 0
+  local sock="${X11_UNIX}/X${n}"
+  [[ -e "${sock}" ]] || return 0
+
+  if [[ -n "$(inodes_bound_at "${sock}")" ]]; then
+    log "leaving ${sock} alone: something is still bound to it."
+    return 0
+  fi
+  local owner
+  owner="$(stat -c '%u' -- "${sock}" 2>/dev/null || echo -1)"
+  if [[ "${owner}" != "$(id -u)" ]]; then
+    log "leaving ${sock} alone: it is owned by uid ${owner}, not us."
+    return 0
+  fi
+  rm -f -- "${sock}"
+  log "removed our own leftover ${sock}"
+}
+
+terminate_server() {
+  [[ -n "${SERVER_PID}" ]] || return 0
+  kill -0 "${SERVER_PID}" 2>/dev/null || return 0
+  if ! is_our_xwayland "${SERVER_PID}"; then
+    err "not signalling pid=${SERVER_PID}: it no longer identity-checks as the X server we started. Leaving it alone."
+    return 0
+  fi
+  log "stopping the X server on :${DISPLAY_NUM} (pid ${SERVER_PID})"
+  kill -TERM "${SERVER_PID}" 2>/dev/null || true
+  local waited=0
+  while kill -0 "${SERVER_PID}" 2>/dev/null && [[ "${waited}" -lt "${TERM_TICKS}" ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "${SERVER_PID}" 2>/dev/null; then
+    if is_our_xwayland "${SERVER_PID}"; then
+      err "the X server ignored TERM for $((TERM_TICKS / 10))s — sending KILL to identity-checked pid=${SERVER_PID}"
+      kill -KILL "${SERVER_PID}" 2>/dev/null || true
+    else
+      err "post-TERM identity loss on pid=${SERVER_PID} — skipping KILL, leaving it alone."
+    fi
+  fi
+}
+
+cleanup() {
+  local ec=$?
+  trap - EXIT
+  terminate_server
+  remove_own_x_socket
+  # Guarded, so a dry run's promise that nothing side-effectful happens is
+  # literally true rather than true-because-the-file-was-never-created: a
+  # dry run names the cookie path it WOULD use without writing it, and must
+  # not go on to unlink that path either.
+  if ! is_dry_run; then
+    [[ -n "${AUTH_FILE}" ]] && rm -f -- "${AUTH_FILE}"
+    [[ -n "${DISPLAY_FD_FILE}" ]] && rm -f -- "${DISPLAY_FD_FILE}"
+  fi
+  exit "${ec}"
+}
+trap cleanup EXIT
+# A Ctrl-C at the launcher is the documented way to stop a bare server, so
+# it must run the cleanup above rather than leaving an X server behind.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Step 1: require_wslg (wsl-common.sh) — refuse without WAYLAND_DISPLAY
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Step 2: refuse the two ways this can be pointed at itself
+# ---------------------------------------------------------------------------
+
+# Nesting. Inside a session this launcher started, DISPLAY and XAUTHORITY
+# both point at our own per-run cookie — running it again there would stack
+# a second rootful X server inside the first, one toplevel deep, with the
+# inner one's session inheriting the outer one's DISPLAY until it is
+# overwritten. Nothing about that is what anybody meant.
+step2_refuse_nesting() {
+  local cookie_base
+  cookie_base="$(basename -- "${XAUTHORITY:-}" 2>/dev/null || true)"
+  if [[ -n "${DISPLAY:-}" && "${cookie_base}" == wsl-desktop-x11shim-*.auth ]]; then
+    err "refusing to run inside a session this launcher already started (DISPLAY=${DISPLAY}, XAUTHORITY=${XAUTHORITY})."
+    err "That would stack a second rootful X server inside the first. Run your X11 apps against the server you already have, or exit that session first."
+    exit 1
+  fi
+}
+
+# The self-exec guard, one level up from the sway launcher's: this launcher
+# never `exec`s a compositor from PATH, but it does run TWO things a user
+# can accidentally point back at it — the session command, and the X server
+# binary. Named `xwayland-wsl` (never `Xwayland`) for the same reason
+# docs/install-wsl-sway.md installs the sway launcher — the repo file
+# `integration/launcher/sway` — under the name `sway-wsl`.
+#
+# Deliberately NOT harmonized with the sway launcher's inline guard: that
+# guard is mutation-tested behind a 60-check suite, re-pointing it at this
+# shared function buys this plan nothing, and the plan puts harmonization on
+# the deferred list on purpose.
+step2_refuse_self_exec() {
+  local session_head=""
+  if [[ "${#SESSION_ARGV[@]}" -gt 0 ]]; then
+    session_head="${SESSION_ARGV[0]}"
+  elif [[ -n "${WSLDESK_X11_SESSION:-}" ]]; then
+    # First word only. A command string that starts with env assignments
+    # (`FOO=1 app`) resolves to nothing here and is simply not caught — this
+    # guard is aimed at the obvious mistake, not at parsing shell.
+    read -r session_head _ <<<"${WSLDESK_X11_SESSION}"
+  fi
+  [[ -n "${session_head}" ]] && refuse_self_exec "${session_head}" "as the session command"
+  refuse_self_exec "${XWAYLAND_BIN}" "as the X server binary"
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: the auth cookie
+# ---------------------------------------------------------------------------
+
+# 0600, under XDG_RUNTIME_DIR, created BEFORE the server, and removed when
+# this launcher exits. We never pass -ac; the cookie is what stops any other
+# local user from connecting, and it is enforced — measured three ways
+# (correct cookie connects, wrong cookie "Invalid MIT-MAGIC-COOKIE-1 key",
+# empty file "Authorization required", task2-evidence/18-).
+#
+# ONE entry, under `:<N>`. The rig runner needs two (a placeholder for the
+# server plus the real display for clients) because `-displayfd` leaves it
+# not knowing N until after the server is up; picking N ourselves removes
+# that problem entirely. The single entry serves both sides: the X server
+# ignores the display field of the entries it loads, and libXau — which does
+# key off it — looks up exactly `:<N>`.
+step3_write_cookie() {
+  local n="$1"
+  AUTH_FILE="${XDG_RUNTIME_DIR}/wsl-desktop-x11shim-$$.auth"
+
+  if is_dry_run; then
+    announce_action "write a 0600 MIT-MAGIC-COOKIE-1 cookie for :${n} to ${AUTH_FILE} (xauth), and remove it on exit"
+    return 0
+  fi
+
+  local cookie
+  cookie="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+  rm -f -- "${AUTH_FILE}"
+  (
+    umask 077
+    : >"${AUTH_FILE}"
+  )
+  chmod 600 -- "${AUTH_FILE}"
+  if ! XAUTHORITY="${AUTH_FILE}" xauth -q -f "${AUTH_FILE}" add ":${n}" MIT-MAGIC-COOKIE-1 "${cookie}"; then
+    err "xauth could not write the cookie file ${AUTH_FILE} — cannot start an X server without access control."
+    exit 1
+  fi
+  log "auth cookie: ${AUTH_FILE} (mode $(stat -c '%a' -- "${AUTH_FILE}"), one entry for :${n})"
+}
+
+# ---------------------------------------------------------------------------
+# Step 4: the window rule (Hyprland hosts only, best-effort)
+# ---------------------------------------------------------------------------
+
+# Registered BEFORE the server starts (see departure 2 in the header). Always
+# with an explicit -i: an ambient HYPRLAND_INSTANCE_SIGNATURE silently
+# redirects an hyprctl call that omits it (docs/traps.md #13) — here the
+# ambient one IS our host, and saying so explicitly is what keeps that true
+# if this is ever run with another instance's signature in the environment.
+#
+# Runtime-only and advisory: `hyprctl keyword` does not run Hyprland's full
+# reload path (docs/traps.md #4), the rule disappears with the compositor,
+# and nothing is left behind in anyone's config. The durable path is the
+# config snippet a user includes on purpose.
+step4_window_rule() {
+  local sig="${HYPRLAND_INSTANCE_SIGNATURE:-}"
+  if [[ -z "${sig}" ]]; then
+    log "host is not Hyprland (no HYPRLAND_INSTANCE_SIGNATURE) — no window rule applied; the X screen will be whatever size your compositor gives the window."
+    return 0
+  fi
+  if ! command -v hyprctl >/dev/null 2>&1; then
+    log "hyprctl not found on PATH — skipping the window rule (advisory; the X screen tracks the window's size either way)."
+    return 0
+  fi
+
+  if is_dry_run; then
+    announce_action "hyprctl -i ${sig} keyword windowrule ${WINDOW_RULE}"
+    return 0
+  fi
+
+  # hyprctl EXITS 0 ON A REJECTED KEYWORD and prints the parse error on
+  # stdout ("invalid field fullscreen: missing a value" — measured,
+  # task3-evidence/15-windowrule-syntax.txt), so the exit status alone would
+  # report success for a rule the compositor threw away. `ok` is the answer
+  # that means it took.
+  local out rc=0
+  out="$(hyprctl -i "${sig}" keyword windowrule "${WINDOW_RULE}" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && "${out}" == ok* ]]; then
+    log "window rule registered with this Hyprland instance (runtime-only, gone when it exits): windowrule = ${WINDOW_RULE}"
+  else
+    err "hyprctl did not accept 'windowrule = ${WINDOW_RULE}' (exit ${rc}, answered: ${out:-<nothing>}) — continuing without it (advisory: the X screen still tracks whatever size the compositor gives the window)."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 5: the X server
+# ---------------------------------------------------------------------------
+
+step5_spawn_server() {
+  local n="$1" geometry="$2"
+  local -a xw_argv=(":${n}" -displayfd 1 -shm -noreset -geometry "${geometry}" -auth "${AUTH_FILE}")
+
+  if is_dry_run; then
+    announce_action "spawn ${XWAYLAND_BIN} ${xw_argv[*]}"
+    announce_action "wait up to $((READY_TICKS / 10))s for it to report :${n} back on -displayfd, then assert ${X11_UNIX}/X${n} is held by our own pid"
+    return 0
+  fi
+
+  if [[ ! -x "${XWAYLAND_BIN}" ]]; then
+    err "${XWAYLAND_BIN} is not there or not executable — install your distro's Xwayland package (Fedora: xorg-x11-server-Xwayland, Debian/Ubuntu: xwayland)."
+    exit 1
+  fi
+  # Resolved ONCE, here, and compared against /proc/<pid>/exe afterwards:
+  # the identity law's exe half is meaningless if the two sides resolve the
+  # path at different times or in different ways.
+  XWAYLAND_REAL="$(readlink -f -- "${XWAYLAND_BIN}")"
+
+  DISPLAY_FD_FILE="${XDG_RUNTIME_DIR}/wsl-desktop-x11shim-$$.displayfd"
+  : >"${DISPLAY_FD_FILE}"
+  # Recorded BEFORE the spawn, not after readiness: from here on a socket can
+  # exist at :<n>, and the exit path has to know which number to check even if
+  # the server dies between binding it and reporting it.
+  DISPLAY_NUM="${n}"
+
+  log "starting ${XWAYLAND_BIN} ${xw_argv[*]}"
+  # Backgrounded subshell that execs, so $! IS the server's own pid and not
+  # a wrapper's (docs/traps.md #12). -displayfd 1 with stdout redirected to
+  # the file above; the server's own diagnostics stay on OUR stderr, where
+  # the user can see them.
+  #
+  # DISPLAY is unset for the server: it is a Wayland client, and inheriting
+  # a display it is not serving has no meaning here. XAUTHORITY is set so
+  # its own -auth handling and anything it spawns agree on one file.
+  (
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY}"
+    export XAUTHORITY="${AUTH_FILE}"
+    unset DISPLAY
+    exec "${XWAYLAND_BIN}" "${xw_argv[@]}"
+  ) >"${DISPLAY_FD_FILE}" &
+  SERVER_PID=$!
+
+  # Readiness: the number the server writes back on -displayfd. It arrives
+  # after the sockets are up, which is what makes this race-free where a
+  # sleep or a socket-file poll would not be.
+  local waited=0 reported=""
+  while [[ "${waited}" -lt "${READY_TICKS}" ]]; do
+    reported="$(grep -m1 -E '^[0-9]+$' "${DISPLAY_FD_FILE}" 2>/dev/null || true)"
+    [[ -n "${reported}" ]] && break
+    kill -0 "${SERVER_PID}" 2>/dev/null || break
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+
+  if [[ -z "${reported}" ]]; then
+    if kill -0 "${SERVER_PID}" 2>/dev/null; then
+      err "the X server did not report a display number within $((READY_TICKS / 10))s — giving up and stopping it."
+    else
+      err "the X server exited before it reported a display number. Its own error output is above this line."
+    fi
+    exit 1
+  fi
+
+  # The server tells us which display it took. With an explicit :<N> that is
+  # a CONFIRMATION, and a mismatch would mean the argv and the exported
+  # DISPLAY disagree — the family's silent-wrong-answer failure mode, so it
+  # is fatal rather than a warning.
+  if [[ "${reported}" != "${n}" ]]; then
+    err "the X server reports display :${reported} but was told :${n}. Refusing to hand a session a DISPLAY that may not be the server we started."
+    exit 1
+  fi
+
+  if ! is_our_xwayland "${SERVER_PID}"; then
+    err "pid ${SERVER_PID} reported :${n} but does not identity-check as the X server we started (exe realpath ${XWAYLAND_REAL}, our own -auth ${AUTH_FILE}, no -rootless)."
+    err "Nothing will be signalled: read /proc/${SERVER_PID}/cmdline and decide for yourself what that process is."
+    exit 1
+  fi
+
+  log "X server ready on :${n} (pid ${SERVER_PID})"
+  assert_socket_is_ours "${n}" "${SERVER_PID}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 7: keymap
+# ---------------------------------------------------------------------------
+
+# Nested inside a Wayland session, Xwayland takes the COMPOSITOR's keymap
+# over wl_keyboard.keymap and installs it into the X server — the mechanism
+# is not in doubt (`Xwayland -help` documents `-nokeymap` as the way to
+# opt OUT of it). So the keymap our Windows-side Super router depends on
+# should arrive here for free from the compositor's own kb_file, and the
+# only case worth acting on is the one where it did not.
+#
+# PROBE FIRST, then act, and never fatally: an X session with the wrong
+# Super key is a nuisance, an X session that refuses to start is a broken
+# desktop. Also XFAIL-shaped by construction on a headless rig — with no
+# wl_seat there is no keyboard capability and no keymap event at all
+# (measured, task2-evidence/19-), which is exactly the "did not arrive" case
+# this branch handles.
+step7_keymap() {
+  local n="$1"
+
+  if ! command -v xkbcomp >/dev/null 2>&1; then
+    log "xkbcomp not found on PATH — cannot check the X server's keymap (advisory; install your distro's xkbcomp if Super does not work in the session)."
+    return 0
+  fi
+
+  if is_dry_run; then
+    announce_action "probe :${n} for <FK24> -> ${KEYMAP_PROBE_KEYSYM} (xkbcomp -xkb), and load ${KEYMAP_FILE} into it with xkbcomp only if that mapping is missing"
+    return 0
+  fi
+
+  # `grep -c`, not `grep -q`: under pipefail a `grep -q` that exits at its
+  # first match SIGPIPEs the producer, and that reads as failure here (the
+  # same trap the hyprland launcher's cursor probe documents). -c drains.
+  local hits
+  hits="$(xkbcomp -xkb ":${n}" - 2>/dev/null | grep -cE "key[[:space:]]+<FK24>.*${KEYMAP_PROBE_KEYSYM}" || true)"
+  if [[ "${hits}" -gt 0 ]]; then
+    log "keymap: the X server already has <FK24> -> ${KEYMAP_PROBE_KEYSYM} from the compositor — nothing to load."
+    return 0
+  fi
+
+  if [[ ! -r "${KEYMAP_FILE}" ]]; then
+    err "keymap: the X server has no <FK24> -> ${KEYMAP_PROBE_KEYSYM} mapping and ${KEYMAP_FILE} is not installed — Super (the F24 the Windows-side router sends) will not work inside this session."
+    err "Fix: cp integration/keymap/wsl-keymap.xkb ${KEYMAP_FILE} — then start this launcher again."
+    return 0
+  fi
+
+  if xkbcomp -w0 "${KEYMAP_FILE}" ":${n}" >/dev/null 2>&1; then
+    log "keymap: loaded ${KEYMAP_FILE} into :${n} with xkbcomp (the compositor did not supply one)."
+  else
+    err "keymap: xkbcomp could not load ${KEYMAP_FILE} into :${n} — continuing without it (advisory). Super will not work inside this session."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 8: the session command, SUPERVISED
+# ---------------------------------------------------------------------------
+
+# Supervised, not exec'd, and the difference is the point: when the session
+# exits we TERM an X server we have IDENTIFIED. Xwayland's own `-terminate`
+# would do it on last-client-disconnect, but that heuristic cannot be
+# identity-checked, and this project kills nothing it has not identified.
+step8_run_session() {
+  local n="$1"
+  local cookie="${AUTH_FILE}"
+
+  if [[ "${#SESSION_ARGV[@]}" -eq 0 && -z "${WSLDESK_X11_SESSION:-}" ]]; then
+    if is_dry_run; then
+      announce_action "no session command: leave the server up and print how to reach it"
+      announce_action "on Ctrl-C: TERM the identity-checked X server, remove ${cookie}"
+      return 0
+    fi
+    log "no session command given — the X server on :${n} stays up until you interrupt this launcher (Ctrl-C)."
+    log "Run X11 apps against it with:"
+    log "  DISPLAY=:${n} XAUTHORITY=${cookie} <your app>"
+    # Wait on the server itself. `wait` is -e-exempt here via the if/else.
+    local srv_rc=0
+    if wait "${SERVER_PID}"; then srv_rc=0; else srv_rc=$?; fi
+    log "the X server exited with status ${srv_rc}."
+    return 0
+  fi
+
+  local -a cmd=()
+  if [[ "${#SESSION_ARGV[@]}" -gt 0 ]]; then
+    cmd=("${SESSION_ARGV[@]}")
+  else
+    # A command STRING needs a shell; an argv from our own command line does
+    # not, and does not get one.
+    cmd=(bash -c "${WSLDESK_X11_SESSION}")
+  fi
+
+  if is_dry_run; then
+    announce_action "run the session command as a supervised child: ${cmd[*]}"
+    announce_action "when it exits: TERM the identity-checked X server (exe realpath + our own -auth ${cookie} + no -rootless), remove ${cookie}"
+    return 0
+  fi
+
+  log "session: ${cmd[*]}"
+  "${cmd[@]}" &
+  SESSION_PID=$!
+  local rc=0
+  if wait "${SESSION_PID}"; then rc=0; else rc=$?; fi
+  SESSION_PID=""
+  log "session command exited with status ${rc} — stopping the X server."
+  return "${rc}"
+}
+
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat >&2 <<EOF
+Usage: xwayland-wsl [--] [session command ...]
+
+Starts a rootful Xwayland inside the Wayland session you are already in, on
+a display number nothing else is using, and runs the session command against
+it. With no command, WSLDESK_X11_SESSION is used; with neither, the server
+comes up bare and this prints what to run against it.
+
+  WSLDESK_X11_SESSION=<cmd>   session command when none is given here
+  WSLDESK_X11_GEOMETRY=WxH    initial X screen size (default ${DEFAULT_GEOMETRY})
+  WSLDESK_DRY_RUN=1           print what would happen; do nothing
+EOF
+  exit 1
+}
+
+SESSION_ARGV=()
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help) usage ;;
+      --)
+        shift
+        break
+        ;;
+      -*) usage ;;
+      *) break ;;
+    esac
+  done
+  SESSION_ARGV=("$@")
+
+  require_wslg
+
+  step2_refuse_nesting
+  step2_refuse_self_exec
+
+  if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    err "XDG_RUNTIME_DIR is not set — there is nowhere private to put this session's X11 auth cookie."
+    err "Every Wayland session has one (your WAYLAND_DISPLAY socket lives in it); if you are constructing an environment by hand, set it."
+    exit 1
+  fi
+
+  local geometry="${WSLDESK_X11_GEOMETRY:-${DEFAULT_GEOMETRY}}"
+  if [[ ! "${geometry}" =~ ^[0-9]+x[0-9]+$ ]]; then
+    err "WSLDESK_X11_GEOMETRY='${geometry}' is not in WxH form (no refresh rate: Xwayland's -geometry takes a size and nothing else)."
+    exit 1
+  fi
+
+  find_free_display
+  local n="${RESULT_DISPLAY_NUM}"
+
+  # Ruling: no silent numbers. Two lines, one for what we took and one for
+  # what we left alone.
+  log "display scan: ${SCAN_TRAIL} — taking :${n} (probed abstract sockets in ${PROC_NET_UNIX}, socket files in ${X11_UNIX}, and lock files in ${LOCK_DIR})"
+  if [[ -n "${DISPLAY:-}" ]]; then
+    log "your session's own X11 is untouched: DISPLAY=${DISPLAY} still points where it did, and its server keeps serving the X11 apps already using it. Only the session command started here sees DISPLAY=:${n}."
+  else
+    log "no DISPLAY was set in this session, so nothing was redirected: :${n} is new, and only the session command started here sees it."
+  fi
+
+  step3_write_cookie "${n}"
+  step4_window_rule
+  step5_spawn_server "${n}" "${geometry}"
+
+  set_env DISPLAY ":${n}"
+  set_env XAUTHORITY "${AUTH_FILE}"
+
+  # WAYLAND_DISPLAY is deliberately left alone. Stripping it would force
+  # every GTK/Qt app in the session down the X11 path, which is a policy
+  # this launcher has no business imposing — but a toolkit that prefers
+  # Wayland WILL bypass the X server it was started next to, and that
+  # surprise is worth one line (the rig runner strips it for exactly this
+  # reason, where measurement rigor, not user preference, is the point).
+  log "note: GTK/Qt apps in this session may still prefer Wayland over the X server on :${n}. Per app, GDK_BACKEND=x11 / QT_QPA_PLATFORM=xcb keeps them inside it."
+
+  step7_keymap "${n}"
+  step8_run_session "${n}"
+}
+
+main "$@"
