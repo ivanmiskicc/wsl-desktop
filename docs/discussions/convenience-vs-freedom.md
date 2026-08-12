@@ -1,6 +1,6 @@
 # Open discussion: convenience vs. freedom in what we ship
 
-Status: PARTLY SETTLED — three positions below are decided by the author and not up for negotiation; the rest is still open, to be settled with Linux-community input before packaging (COPR/AUR/winget/rootfs). Until then, v0.1 documents what each component touches and how to remove it, and defaults nothing to resident.
+Status: PARTLY SETTLED — four positions below are decided by the author and not up for negotiation; the rest is still open, to be settled with Linux-community input before packaging (COPR/AUR/winget/rootfs). Until then, v0.1 documents what each component touches and how to remove it, and defaults nothing to resident.
 
 ## The tension
 
@@ -14,7 +14,7 @@ and minimal resident machinery. The two trust-critical components:
 
 ## Decided positions (author, 2026-08-11) — not open questions
 
-These three are settled. They constrain the answers to everything in the
+These four are settled. They constrain the answers to everything in the
 next section rather than being answered by it.
 
 **1. The patch/package rung is first-class forever, and our packages never
@@ -44,6 +44,25 @@ instructions in this repo, not as scripts that make the choice for you.
 Erring toward too little automation is the intended failure mode: it is
 easy to add a convenience later once people ask for it, and very hard to
 take one back from users who have come to depend on its side effects.
+
+**4. The preinstalled rice is the compositor's OWN stock default, plus our
+WSL wiring and nothing else.** For every compositor this project packages
+or ships in a rootfs, what a user sees on first launch is that
+compositor's own default configuration exactly as its upstream ships it —
+Hyprland's default look, sway's default look — with our integration added
+as a single sourced/included snippet: the keymap, the router binds, the
+`winmode` binds, `xwayland disable` where it applies, and the launcher's
+generated output rule. We never ship a rice of our own as the default. No
+colors, fonts, bars, wallpapers, gaps or animations of ours are anyone's
+starting point; a user who wants a rice brings or writes one, and ours
+would only be one more thing to undo. This is position 3 applied to
+appearance specifically: taste is not load-bearing machinery. Both config
+packs already conform (`integration/config/hyprland-wsl.conf`,
+`integration/config/sway-wsl.conf` — snippets that set no appearance
+whatsoever), both install walkthroughs implement it literally by starting
+from the compositor's own default config file
+(`docs/install-wsl.md` step 8, `docs/install-wsl-sway.md` step 5), and the
+rootfs plan inherits the rule rather than relitigating it.
 
 ## Questions to settle
 
