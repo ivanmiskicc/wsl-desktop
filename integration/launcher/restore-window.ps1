@@ -15,6 +15,25 @@
     WSLg maps its host window MINIMIZED. This script finds the window
     whose title matches -TitlePattern and:
 
+      1. ShowWindowAsync(..., SW_RESTORE) — restore from minimized.
+      2. SetWindowPos(..., SWP_NOSIZE) — move it to (0,0), size untouched.
+      3. SetForegroundWindow(...) — bring it to the front.
+
+    SW_RESTORE, NEVER SW_MAXIMIZE: once the compositor patches (Task
+    9/A6) start enforcing a maximized/fullscreen xdg_toplevel's mandatory
+    size, a window Windows maximizes on its own imposes a size aquamarine
+    did not negotiate — a mismatched buffer submission is a fatal
+    protocol error 4, instant death of the Wayland connection.
+    xdg_toplevel.set_fullscreen is also erratic over RAIL. Actual
+    fullscreen is winmode.ps1's job (Task 14) — it resizes/reparents the
+    window explicitly rather than asking Windows to maximize it, and the
+    launcher only calls it after THIS script has succeeded once.
+
+    Does not resize the window: leaving cx/cy alone (SWP_NOSIZE) keeps
+    whatever size WSLg's own toplevel negotiation already gave it, for
+    the same mandatory-size reason above — this script's job is only to
+    get it un-minimized, positioned, and focused.
+
 .PARAMETER TitlePattern
     Wildcard pattern (PowerShell -like) matched against window titles.
     Defaults to 'aquamarine - WAYLAND*', which is the Hyprland adapter's
@@ -34,24 +53,6 @@
     every time and the launcher's retry loop runs out silently. That is
     why the default is the Hyprland one (the caller that has always relied
     on it keeps working unchanged) and the sway path passes its own.
-      1. ShowWindowAsync(..., SW_RESTORE) — restore from minimized.
-      2. SetWindowPos(..., SWP_NOSIZE) — move it to (0,0), size untouched.
-      3. SetForegroundWindow(...) — bring it to the front.
-
-    SW_RESTORE, NEVER SW_MAXIMIZE: once the compositor patches (Task
-    9/A6) start enforcing a maximized/fullscreen xdg_toplevel's mandatory
-    size, a window Windows maximizes on its own imposes a size aquamarine
-    did not negotiate — a mismatched buffer submission is a fatal
-    protocol error 4, instant death of the Wayland connection.
-    xdg_toplevel.set_fullscreen is also erratic over RAIL. Actual
-    fullscreen is winmode.ps1's job (Task 14) — it resizes/reparents the
-    window explicitly rather than asking Windows to maximize it, and the
-    launcher only calls it after THIS script has succeeded once.
-
-    Does not resize the window: leaving cx/cy alone (SWP_NOSIZE) keeps
-    whatever size WSLg's own toplevel negotiation already gave it, for
-    the same mandatory-size reason above — this script's job is only to
-    get it un-minimized, positioned, and focused.
 
 .NOTES
     Syntax-only verified in this repo (no Windows box available in this
