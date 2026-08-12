@@ -10,9 +10,14 @@ set -euo pipefail
 # Implements, in order, exactly the 9 steps Task 13 of
 # docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md specifies:
 #   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
-#   2. modprobe vgem if /dev/dri/card0 is missing (sudo -n, never prompts)
-#   3. replace a symlinked /tmp/.X11-unix with a real 1777 dir + bind-mount
-#      WSLg's own X0 socket back into it
+#   2. modprobe vgem if /dev/dri/card0 is missing (sudo -n, never prompts);
+#      if it exists but isn't readable, name its ACTUAL owning group
+#      instead of assuming 'video' (Ubuntu's kernel hands out different
+#      default GIDs than Fedora's — see recipes/wsl-dri-udev/)
+#   3. converge /tmp/.X11-unix on a real, writable 1777 dir with WSLg's X0
+#      socket bind-mounted back into it, whichever of four layouts it's
+#      currently in (WSLg's original symlink, absent, a read-only mount —
+#      Ubuntu 26.04+ — or merely wrong perms/ownership)
 #   4. export AQ_NO_KMS_REQUIREMENT, AQ_DRM_DEVICES
 #   5. query the Windows PRIMARY display's real mode (get-display-mode.ps1)
 #      and export AQ_WAYLAND_MODE
@@ -51,6 +56,12 @@ set -euo pipefail
 #   WSLDESK_TEST_DXG=1              force the GPU auto-detect d3d12 branch
 #   WSLDESK_D3D12_DRI_DRIVER=<path> override the d3d12 dri driver search
 #   WSLDESK_TEST_LIBAQUAMARINE=<path> override the libaquamarine.so search
+#   WSLDESK_TEST_X11DIR=<path>      override step 3's /tmp/.X11-unix path,
+#                                    so its symlink/missing/not-writable/
+#                                    wrong-perm branches can each be
+#                                    exercised against a scratch path
+#                                    instead of this machine's real, live
+#                                    /tmp/.X11-unix
 #
 # Windows interop (get-display-mode.ps1, restore-window.ps1, winmode.ps1)
 # is always invoked as `powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -88,7 +99,9 @@ RESTORE_WINDOW_PS1="${WSLDESK_HOME}/restore-window.ps1"
 WINMODE_PS1="${WSLDESK_HOME}/winmode.ps1"
 
 GENERATED_CONF="${HOME}/.config/hypr/wsl-generated.conf"
-X11_UNIX="/tmp/.X11-unix"
+# WSLDESK_TEST_X11DIR (see header) lets tests point step 3 at a scratch
+# path instead of the real, live /tmp/.X11-unix.
+X11_UNIX="${WSLDESK_TEST_X11DIR:-/tmp/.X11-unix}"
 CARD0="/dev/dri/card0"
 DXG_DEVICE="/dev/dxg"
 WSL_LIB_DIR="/usr/lib/wsl/lib"
@@ -160,13 +173,37 @@ step2_ensure_vgem() {
     fi
   fi
 
-  # card0 readable requires group 'video' + a full 'wsl --shutdown' after
-  # usermod (group membership doesn't apply to a running session) — detect
-  # and instruct once, don't loop waiting for it.
-  if [[ -e "${CARD0}" && ! -r "${CARD0}" ]] && ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx video; then
-    err "${CARD0} exists but is not readable by $(id -un) — you are not in the 'video' group."
-    err "Fix: sudo usermod -aG video $(id -un)"
-    err "Group membership only takes effect after a full WSL restart — from Windows PowerShell: wsl --shutdown — then start this distro again."
+  # card0 readable requires membership in whichever group ACTUALLY owns
+  # the node, plus a full 'wsl --shutdown' after usermod (group membership
+  # doesn't apply to a running session) — detect and instruct once, don't
+  # loop waiting for it.
+  #
+  # Credit: techneut92/wsl-gnome-rdp-installer (MIT) —
+  # docs/research/competitor-audit-techneut92.md item #7 documents that
+  # the kernel's default GIDs for /dev/dri/card*/renderD* (39, 108) map to
+  # 'video'/'render' on Fedora but to unrelated groups (e.g. 'irc',
+  # 'netdev') on Ubuntu, so a hardcoded "join video" instruction can be a
+  # complete no-op there even after the user follows it exactly. We name
+  # the node's ACTUAL owning group instead of assuming, and point at
+  # recipes/wsl-dri-udev/ (our own port of his extras/wsl-dri-udev.rules)
+  # when that group isn't one of the two canonical names.
+  if [[ -e "${CARD0}" && ! -r "${CARD0}" ]]; then
+    local owning_group
+    owning_group="$(stat -c '%G' -- "${CARD0}" 2>/dev/null || echo unknown)"
+
+    if id -nG 2>/dev/null | tr ' ' '\n' | grep -qx -- "${owning_group}"; then
+      err "${CARD0} exists and $(id -un) is already in its owning group ('${owning_group}') but it's still not readable — group membership needs a full WSL restart to take effect."
+      err "From Windows PowerShell (NOT inside WSL): wsl --shutdown — then start this distro again."
+    elif [[ "${owning_group}" == "video" || "${owning_group}" == "render" ]]; then
+      err "${CARD0} exists but is not readable by $(id -un) — you are not in its owning group ('${owning_group}')."
+      err "Fix: sudo usermod -aG ${owning_group} $(id -un)"
+      err "Group membership only takes effect after a full WSL restart — from Windows PowerShell: wsl --shutdown — then start this distro again."
+    else
+      err "${CARD0} exists but is not readable by $(id -un) — its owning group ('${owning_group}') is neither 'video' nor 'render'."
+      err "This is a known Ubuntu-kernel quirk (WSL's default DRI device GIDs don't map to the canonical group names there)."
+      err "Fix: install recipes/wsl-dri-udev/99-wsl-dri.rules (see recipes/wsl-dri-udev/README.md), then: sudo usermod -aG video $(id -un)"
+      err "The new udev rule and group membership only take effect after a full WSL restart — from Windows PowerShell: wsl --shutdown — then start this distro again."
+    fi
   fi
 }
 
@@ -176,24 +213,68 @@ step2_ensure_vgem() {
 
 print_x11_unix_sudoers_hint() {
   cat >&2 <<EOF
-  If sudo prompts for a password even with -n, add a sudoers rule (via
-  'sudo visudo -f /etc/sudoers.d/wsl-desktop') covering:
-    $(id -un) ALL=(root) NOPASSWD: /usr/bin/rm -f ${X11_UNIX}, /usr/bin/mkdir -m 1777 ${X11_UNIX}, /usr/bin/mount --bind * ${X11_UNIX}
+  If sudo prompts for a password even with -n, add sudoers rules (via
+  'sudo visudo -f /etc/sudoers.d/wsl-desktop') covering every command this
+  step may run, across all the layouts it detects:
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/rm -f ${X11_UNIX}
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/mkdir -m 1777 ${X11_UNIX}
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/mount --bind * ${X11_UNIX}
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/mount -t tmpfs -o mode=1777 tmpfs ${X11_UNIX}
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/touch ${X11_UNIX}/X0
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/mount --bind * ${X11_UNIX}/X0
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/umount *
+    $(id -un) ALL=(root) NOPASSWD: /usr/bin/chmod 1777 ${X11_UNIX}
 EOF
 }
 
-# Hyprland lstat()s /tmp/.X11-unix and rejects a symlink — a deliberate
-# symlink-attack guard that must never be patched out. WSLg ships that path
-# AS a symlink into a read-only tmpfs, so every start replaces it with a
-# real, world-writable-sticky directory and bind-mounts WSLg's real socket
-# dir back inside so WSLg's own X apps keep working. /tmp is fresh every
-# WSL boot, so this runs unconditionally on every launch.
-step3_fix_x11_unix() {
-  if [[ ! -L "${X11_UNIX}" ]]; then
-    log "${X11_UNIX} is not a symlink — nothing to fix."
+# classify_x11_unix — pure detection, no side effects: only -L/-e/-d/-w and
+# one stat call, never a write. This step's decision logic always runs for
+# real even under WSLDESK_DRY_RUN=1 (see the file-header note on that), so
+# it must stay safe to run against this machine's REAL, live
+# /tmp/.X11-unix — a probe that actually wrote a test file would violate
+# that on every dry run.
+#
+# Prints one of: symlink | missing | not-writable | wrong-perm | ok
+#
+# "not-writable" and "wrong-perm" both answer gap #7's "(c) wrong
+# perms/ownership" case as well as "(b) read-only mount/tmpfs" — we don't
+# try to tell a genuine read-only MOUNT apart from a plain restrictive
+# owner/mode from userspace (that would need `findmnt`/`mountpoint`,
+# neither guaranteed present on a minimal Ubuntu WSL rootfs). Anything
+# still unwritable after the `-w` check gets the heavier
+# stack-a-writable-tmpfs-and-preserve-X0 fix, which is a strict superset:
+# it also fixes a plain ownership problem, just at the cost of a remount
+# where a bare chmod would have sufficed. Anything writable but not mode
+# 1777 gets the lighter plain chmod fix.
+classify_x11_unix() {
+  if [[ -L "${X11_UNIX}" ]]; then
+    echo symlink
     return 0
   fi
+  if [[ ! -e "${X11_UNIX}" || ! -d "${X11_UNIX}" ]]; then
+    echo missing
+    return 0
+  fi
+  if [[ ! -w "${X11_UNIX}" ]]; then
+    echo not-writable
+    return 0
+  fi
+  local mode
+  mode="$(stat -c '%a' -- "${X11_UNIX}" 2>/dev/null || true)"
+  if [[ "${mode}" == "1777" ]]; then
+    echo ok
+  else
+    echo wrong-perm
+  fi
+}
 
+# Hyprland lstat()s /tmp/.X11-unix and rejects a symlink — a deliberate
+# symlink-attack guard that must never be patched out. This is WSLg's
+# ORIGINAL layout: the path ships as a symlink into a read-only tmpfs
+# holding WSLg's real X11 socket(s). Replace it with a real,
+# world-writable-sticky directory and bind-mount WSLg's real socket dir
+# back inside so WSLg's own X apps keep working.
+fix_x11_unix_symlink() {
   local real_target
   real_target="$(readlink -f -- "${X11_UNIX}" 2>/dev/null || true)"
   if [[ -z "${real_target}" || ! -d "${real_target}" ]]; then
@@ -219,6 +300,134 @@ step3_fix_x11_unix() {
     return 0
   fi
   log "replaced the ${X11_UNIX} symlink with a real 1777 dir, bind-mounted WSLg's X0 socket back in"
+}
+
+# The path simply doesn't exist yet — nothing of WSLg's to preserve, since
+# nothing can have created a socket inside a directory that isn't there.
+fix_x11_unix_missing() {
+  if is_dry_run; then
+    announce_action "sudo -n mkdir -m 1777 ${X11_UNIX} (currently absent)"
+    return 0
+  fi
+  if ! sudo -n mkdir -m 1777 -- "${X11_UNIX}" 2>/dev/null; then
+    err "${X11_UNIX} does not exist and sudo -n could not create it — XWayland/X11 apps will not work until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    return 0
+  fi
+  log "created ${X11_UNIX} as a real 1777 dir (it did not previously exist)."
+}
+
+# Already a real, writable directory — just the wrong mode/owner. A plain
+# chmod is enough: once it's 1777 (world-writable, sticky), ownership of
+# the directory entry itself no longer matters for anyone's ability to
+# create a socket inside it.
+fix_x11_unix_wrong_perm() {
+  local mode
+  mode="$(stat -c '%a' -- "${X11_UNIX}" 2>/dev/null || echo unknown)"
+  if is_dry_run; then
+    announce_action "sudo -n chmod 1777 ${X11_UNIX} (currently mode ${mode})"
+    return 0
+  fi
+  if ! sudo -n chmod 1777 -- "${X11_UNIX}" 2>/dev/null; then
+    err "${X11_UNIX} exists and is writable but is mode ${mode} (needs 1777) and sudo -n could not fix it — XWayland/X11 apps may refuse to use it until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    return 0
+  fi
+  log "corrected ${X11_UNIX} from mode ${mode} to 1777."
+}
+
+# Ubuntu 26.04+ ships /tmp/.X11-unix as a READ-ONLY mount, not a symlink
+# (also reached for a plain directory that's unwritable for some other
+# reason — see classify_x11_unix's comment). Hyprland's own symlink guard
+# is happy with a real directory here, but a read-only one still blocks
+# anything from creating sockets in it. We can't chmod our way out of an
+# actually-read-only MOUNT, and Ubuntu 26.04's WSLg mount is
+# visible-but-not-unmountable from inside the distro's own mount
+# namespace, so instead of unmounting we bind-mount it ASIDE to preserve
+# whatever WSLg already put there, STACK a fresh writable tmpfs directly
+# on top (this hides, but doesn't disturb, the mount underneath), then
+# bind WSLg's X0 socket back in from the preserved copy.
+#
+# Technique credit: techneut92/wsl-gnome-rdp-installer (MIT),
+# units/wslg-x11-unix-fix.sh — see
+# docs/research/competitor-audit-techneut92.md item #6. Our own port: we
+# preserve/bind just the X0 socket rather than the whole directory, and
+# clean up our own preservation mount afterward (that mount is ours, made
+# with our own sudo, and unmounting IT is not the same as unmounting
+# WSLg's own read-only mount underneath — the latter is what Ubuntu 26.04
+# won't allow from inside the distro).
+fix_x11_unix_not_writable() {
+  if is_dry_run; then
+    announce_action "sudo -n mount --bind ${X11_UNIX} <preserve-dir> (capture WSLg's existing X11 sockets before stacking a new mount over the path)"
+    announce_action "sudo -n mount -t tmpfs -o mode=1777 tmpfs ${X11_UNIX} (stack a fresh writable dir — the read-only mount underneath can't be unmounted from in here, so it's left in place, just hidden)"
+    announce_action "sudo -n mount --bind <preserve-dir>/X0 ${X11_UNIX}/X0 (bind WSLg's X0 socket back into the new writable dir, if it had one)"
+    return 0
+  fi
+
+  local preserve_dir
+  preserve_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/.wsldesk-x11-preserve.XXXXXX" 2>/dev/null || true)"
+  if [[ -z "${preserve_dir}" ]]; then
+    err "${X11_UNIX} is not writable and a scratch directory to preserve WSLg's existing X11 sockets could not be created — XWayland/X11 apps may not work until this is fixed by hand."
+    return 0
+  fi
+
+  if ! sudo -n mount --bind -- "${X11_UNIX}" "${preserve_dir}" 2>/dev/null; then
+    err "${X11_UNIX} is not writable (a read-only mount, not a symlink) and sudo -n could not bind-mount it aside to preserve WSLg's existing X11 sockets — XWayland/X11 apps may not work until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    rmdir -- "${preserve_dir}" 2>/dev/null || true
+    return 0
+  fi
+
+  local had_x0=0
+  [[ -e "${preserve_dir}/X0" ]] && had_x0=1
+
+  if ! sudo -n mount -t tmpfs -o mode=1777 tmpfs "${X11_UNIX}" 2>/dev/null; then
+    err "could not stack a fresh writable tmpfs over ${X11_UNIX} (sudo -n failed) — XWayland/X11 apps may not work until this is fixed by hand."
+    print_x11_unix_sudoers_hint
+    sudo -n umount -- "${preserve_dir}" 2>/dev/null || true
+    rmdir -- "${preserve_dir}" 2>/dev/null || true
+    return 0
+  fi
+
+  if [[ "${had_x0}" -eq 1 ]]; then
+    if ! sudo -n touch -- "${X11_UNIX}/X0" 2>/dev/null || ! sudo -n mount --bind -- "${preserve_dir}/X0" "${X11_UNIX}/X0" 2>/dev/null; then
+      err "stacked a fresh writable tmpfs over ${X11_UNIX} but could not bind WSLg's X0 socket back in — WSLg-side X11 apps (and DISPLAY=:0) may stop working until this is fixed by hand."
+      print_x11_unix_sudoers_hint
+    else
+      log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink — the Ubuntu 26.04+ WSLg layout) and bound WSLg's X0 socket back in."
+    fi
+  else
+    log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink); no existing X0 socket was found underneath to preserve."
+  fi
+
+  sudo -n umount -- "${preserve_dir}" 2>/dev/null || true
+  rmdir -- "${preserve_dir}" 2>/dev/null || true
+}
+
+# /tmp is fresh every WSL boot, so this runs unconditionally on every
+# launch. Converges whichever of the four layouts we found on a real,
+# writable 1777 dir at ${X11_UNIX} with WSLg's X0 socket available inside
+# it — never a symlink (see fix_x11_unix_symlink's guard note above).
+step3_fix_x11_unix() {
+  local state
+  state="$(classify_x11_unix)"
+  case "${state}" in
+    ok)
+      log "${X11_UNIX} is already a real, writable 1777 dir — nothing to fix."
+      ;;
+    symlink)
+      fix_x11_unix_symlink
+      ;;
+    missing)
+      fix_x11_unix_missing
+      ;;
+    not-writable)
+      fix_x11_unix_not_writable
+      ;;
+    wrong-perm)
+      fix_x11_unix_wrong_perm
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------

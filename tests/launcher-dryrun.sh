@@ -373,6 +373,140 @@ test_cursor_probe_real_marker() {
 }
 
 # ---------------------------------------------------------------------------
+# Step 3 (/tmp/.X11-unix) branch coverage — the launcher's REAL
+# classify_x11_unix()/fix_x11_unix_*() functions, exercised via
+# WSLDESK_TEST_X11DIR (the launcher's own test-only override, see its
+# header) against scratch paths under SCRATCH_BASE. Never the real, live
+# /tmp/.X11-unix — see the safety-net check at the bottom of this file.
+#
+# The genuine Ubuntu 26.04+ layout (a real read-only tmpfs MOUNT stacked
+# by WSLg) can't be reproduced here without root; chmod 555 on a
+# plain owned directory is the closest unprivileged stand-in — it makes
+# `[[ -w ]]` false exactly like a read-only mount would, so it exercises
+# the same classify_x11_unix() branch and the same dry-run ACTION lines,
+# even though fix_x11_unix_not_writable()'s actual `mount` calls (gated
+# behind is_dry_run and never reached here) are review-only.
+# ---------------------------------------------------------------------------
+
+test_x11_unix_symlink() {
+  local base="${SCRATCH_BASE}/x11-symlink-fixture"
+  mkdir -p -- "${base}/target"
+  ln -s -- "${base}/target" "${base}/x11-unix"
+
+  run_launcher "x11-symlink" WAYLAND_DISPLAY=wayland-0 WSLDESK_TEST_X11DIR="${base}/x11-unix"
+
+  if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    record PASS "x11-unix (symlink layout): exits 0" "exit=${LAST_EXIT}"
+  else
+    record FAIL "x11-unix (symlink layout): exits 0" "exit=${LAST_EXIT} stderr=${LAST_STDERR}"
+  fi
+
+  if grep -qF "ACTION remove the symlink ${base}/x11-unix -> ${base}/target" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (symlink layout): announces removing the symlink" "present"
+  else
+    record FAIL "x11-unix (symlink layout): announces removing the symlink" "stdout=${LAST_STDOUT}"
+  fi
+
+  if grep -qF "ACTION sudo -n mount --bind ${base}/target ${base}/x11-unix" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (symlink layout): announces the rebind" "present"
+  else
+    record FAIL "x11-unix (symlink layout): announces the rebind" "stdout=${LAST_STDOUT}"
+  fi
+}
+
+test_x11_unix_missing() {
+  local target="${SCRATCH_BASE}/x11-missing-fixture/x11-unix"
+  mkdir -p -- "$(dirname -- "${target}")"
+  # deliberately not created — this is the "absent" branch
+
+  run_launcher "x11-missing" WAYLAND_DISPLAY=wayland-0 WSLDESK_TEST_X11DIR="${target}"
+
+  if grep -qF "ACTION sudo -n mkdir -m 1777 ${target}" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (absent): announces mkdir -m 1777" "present"
+  else
+    record FAIL "x11-unix (absent): announces mkdir -m 1777" "stdout=${LAST_STDOUT}"
+  fi
+
+  if [[ ! -e "${target}" ]]; then
+    record PASS "x11-unix (absent): dry run created nothing" "still absent"
+  else
+    record FAIL "x11-unix (absent): dry run created nothing" "unexpectedly exists"
+  fi
+}
+
+test_x11_unix_wrong_perm() {
+  local target="${SCRATCH_BASE}/x11-wrong-perm-fixture/x11-unix"
+  mkdir -p -- "${target}"
+  chmod 700 -- "${target}"
+
+  run_launcher "x11-wrong-perm" WAYLAND_DISPLAY=wayland-0 WSLDESK_TEST_X11DIR="${target}"
+
+  if grep -qF "ACTION sudo -n chmod 1777 ${target} (currently mode 700)" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (writable, wrong mode): announces chmod 1777" "present"
+  else
+    record FAIL "x11-unix (writable, wrong mode): announces chmod 1777" "stdout=${LAST_STDOUT}"
+  fi
+
+  local mode_after
+  mode_after="$(stat -c '%a' -- "${target}" 2>/dev/null || true)"
+  if [[ "${mode_after}" == "700" ]]; then
+    record PASS "x11-unix (writable, wrong mode): dry run left mode untouched" "still 700"
+  else
+    record FAIL "x11-unix (writable, wrong mode): dry run left mode untouched" "mode is now ${mode_after}"
+  fi
+}
+
+test_x11_unix_not_writable() {
+  local target="${SCRATCH_BASE}/x11-not-writable-fixture/x11-unix"
+  mkdir -p -- "${target}"
+  # No write bit even for the owner: the closest unprivileged stand-in for
+  # a read-only MOUNT — see the section comment above.
+  chmod 555 -- "${target}"
+
+  run_launcher "x11-not-writable" WAYLAND_DISPLAY=wayland-0 WSLDESK_TEST_X11DIR="${target}"
+
+  if grep -qF "ACTION sudo -n mount --bind ${target} " <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (not writable): announces preserving existing sockets" "present"
+  else
+    record FAIL "x11-unix (not writable): announces preserving existing sockets" "stdout=${LAST_STDOUT}"
+  fi
+
+  if grep -qF "ACTION sudo -n mount -t tmpfs -o mode=1777 tmpfs ${target}" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (not writable): announces stacking a writable tmpfs" "present"
+  else
+    record FAIL "x11-unix (not writable): announces stacking a writable tmpfs" "stdout=${LAST_STDOUT}"
+  fi
+
+  if grep -qF "ACTION sudo -n mount --bind" <<<"${LAST_STDOUT}" && grep -qF "${target}/X0" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (not writable): announces binding X0 back in" "present"
+  else
+    record FAIL "x11-unix (not writable): announces binding X0 back in" "stdout=${LAST_STDOUT}"
+  fi
+
+  chmod 700 -- "${target}" 2>/dev/null || true
+}
+
+test_x11_unix_ok() {
+  local target="${SCRATCH_BASE}/x11-ok-fixture/x11-unix"
+  mkdir -p -- "${target}"
+  chmod 1777 -- "${target}"
+
+  run_launcher "x11-ok" WAYLAND_DISPLAY=wayland-0 WSLDESK_TEST_X11DIR="${target}"
+
+  if grep -qF "already a real, writable 1777 dir" <<<"${LAST_STDERR}"; then
+    record PASS "x11-unix (already correct): logs nothing-to-fix" "present"
+  else
+    record FAIL "x11-unix (already correct): logs nothing-to-fix" "stderr=${LAST_STDERR}"
+  fi
+
+  if grep -qF "${target}" <<<"${LAST_STDOUT}"; then
+    record FAIL "x11-unix (already correct): no fix ACTION announced" "found target path in stdout: ${LAST_STDOUT}"
+  else
+    record PASS "x11-unix (already correct): no fix ACTION announced" "target path absent from stdout"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 
 main() {
   test_env1_no_wayland_display
@@ -381,6 +515,11 @@ main() {
   test_mode_override
   test_cursor_probe_no_marker
   test_cursor_probe_real_marker
+  test_x11_unix_symlink
+  test_x11_unix_missing
+  test_x11_unix_wrong_perm
+  test_x11_unix_not_writable
+  test_x11_unix_ok
 
   if [[ -e "${REAL_GENERATED_CONF}" ]]; then
     if [[ "$(cat -- "${REAL_GENERATED_CONF}")" == "${REAL_CONF_BEFORE}" ]]; then
