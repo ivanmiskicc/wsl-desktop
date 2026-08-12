@@ -22,7 +22,12 @@ set -euo pipefail
 #                     the scratch home either way.
 #
 # Exit code mirrors `timeout`'s convention: 124 means sway was still running
-# at the timeout ("survived"); anything else is how it died.
+# at the timeout ("survived"). 125 is a third, distinct outcome —
+# IDENTITY-LOST: the pid this script was tracking failed its is_our_sway()
+# re-check right before the timeout's TERM would have been sent, so this
+# script refused to signal it and refused to call it SURVIVED either
+# (fix round 1, review-caught: that case used to silently fall through to
+# 124). Anything else is how sway actually died (its own exit status).
 #
 # Socket resolution for follow-up commands (e.g. swaymsg -t get_outputs
 # while this script is still blocked on the run): sway's own IPC socket
@@ -250,30 +255,41 @@ main() {
   done
   if kill -0 "${sway_pid}" 2>/dev/null; then
     if ! is_our_sway "${sway_pid}"; then
-      err "refusing to send TERM — pid=${sway_pid} no longer identity-checks as ${PREFIX}/bin/sway"
+      # Identity lost right at the one moment it matters most: about to
+      # send the timeout's TERM to a pid this script can no longer verify
+      # is still sway (pid reuse after an unrelated crash, most likely).
+      # Fix round 1 (review) caught this falling through to status=124
+      # below — SURVIVED, the one outcome this whole check exists to rule
+      # out. Refusing the kill AND refusing to call it SURVIVED: a
+      # distinct exit status (125, mirroring GNU timeout's own "timeout
+      # itself failed" code — this is our control logic failing to verify
+      # safety, not the child process's own outcome) that no caller can
+      # mistake for either SURVIVED or a normal DIED exit code.
+      err "IDENTITY-LOST: pid=${sway_pid} no longer identity-checks as ${PREFIX}/bin/sway right before this run's TERM would have been sent — refusing to signal it, and refusing to report SURVIVED"
+      status=125
     else
       kill -TERM "${sway_pid}" 2>/dev/null || true
+      local kill_waited=0
+      while kill -0 "${sway_pid}" 2>/dev/null && [[ "${kill_waited}" -lt $((KILL_AFTER_SECS * 5)) ]]; do
+        sleep 0.2
+        kill_waited=$((kill_waited + 1))
+      done
+      if kill -0 "${sway_pid}" 2>/dev/null && is_our_sway "${sway_pid}"; then
+        kill -KILL "${sway_pid}" 2>/dev/null || true
+      fi
+      status=124
     fi
-    local kill_waited=0
-    while kill -0 "${sway_pid}" 2>/dev/null && [[ "${kill_waited}" -lt $((KILL_AFTER_SECS * 5)) ]]; do
-      sleep 0.2
-      kill_waited=$((kill_waited + 1))
-    done
-    if kill -0 "${sway_pid}" 2>/dev/null && is_our_sway "${sway_pid}"; then
-      kill -KILL "${sway_pid}" 2>/dev/null || true
-    fi
-    status=124
   else
     wait "${sway_pid}" 2>/dev/null
     status=$?
   fi
   CLEANUP_SWAY_PID=""
 
-  if [[ "${status}" -eq 124 ]]; then
-    log "SURVIVED: still running after ${run_timeout}s (timeout sent TERM) — see ${log_target}"
-  else
-    log "DIED: exit status ${status} — see ${log_target}"
-  fi
+  case "${status}" in
+    124) log "SURVIVED: still running after ${run_timeout}s (timeout sent TERM) — see ${log_target}" ;;
+    125) log "IDENTITY-LOST: not reporting SURVIVED or DIED — see ${log_target}" ;;
+    *) log "DIED: exit status ${status} — see ${log_target}" ;;
+  esac
   exit "${status}"
 }
 
