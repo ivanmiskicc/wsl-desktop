@@ -1,6 +1,21 @@
 # wsl-desktop
 
-Real Wayland compositors inside WSL2 — no VM, no nested window. Actual Hyprland with tiling, blur and animations, fullscreen over the taskbar, sharing one clipboard, one filesystem, one keyboard with Windows.
+Real Wayland compositors inside WSL2 — no VM, no nested window. Two compositor families: Hyprland with tiling, blur and animations, and sway (the wlroots family) running stock and unpatched — fullscreen over the taskbar, sharing one clipboard, one filesystem, one keyboard with Windows.
+
+## Compositor families
+
+| Family | What it ships | Rendering | Compositor patches | Rig result | Next |
+|---|---|---|---|---|---|
+| **aquamarine / Hyprland** — v0.1 | patched aquamarine + Hyprland built from source, launcher, config snippet, Windows companion — [`docs/install-wsl.md`](docs/install-wsl.md) | GPU (`d3d12` on a vgem node), `llvmpipe` floor | 21 (17 aquamarine + 4 Hyprland) | 15 PASS + 1 XFAIL, `docs/verification.md` §1 | the golden-device pass on real Windows |
+| **wlroots / sway** — v1 | *unpatched* upstream sway + wlroots — your distro's package or the pinned pair from source — launcher, config snippet, same Windows companion — [`docs/install-wsl-sway.md`](docs/install-wsl-sway.md) | CPU (`pixman`); no DRM node, no vgem, no `video` group | **0** | 16 PASS + 1 XFAIL, `docs/verification.md` §9 | GPU + Xwayland `-shm` (a ~3–5 commit wlroots series) = v2 |
+
+Both rows say **rig result**, and that is the whole claim: a headless
+Weston rig reproducing WSLg's protocol surface (no dmabuf, `wl_shm`-only
+presentation), not a real Windows host. Neither family has had its
+golden-device pass yet. The sway family in particular is verified against
+the pinned sway 1.12 / wlroots 0.20.2 pair built from source; the stock
+distro-package path is checked only as far as configuration validating
+cleanly (`docs/install-wsl-sway.md` step 1a).
 
 ## Status
 
@@ -22,6 +37,17 @@ and a few others) and can't be claimed done until that pass happens.
 The clipboard bridge and screenshot tooling (`hyprshot`) are **not** part
 of v0.1 — deferred pending the open question in
 [Design stance](#design-stance), see `docs/roadmap.md`.
+
+The wlroots/sway adapter (v1) is the second family, and it is a different
+kind of thing: pure integration, zero compositor patches. wlroots' nested
+Wayland backend already presents through `wl_shm` with the pixman CPU
+renderer against a dmabuf-less host, which the rig confirmed empirically
+with a stock, unpatched build — so what this project adds there is a
+launcher, a config snippet and rig coverage, and a distro's own `sway`
+package is a supported way to get the compositor. It is CPU-rendered and
+ships with XWayland disabled; both are v2 work, not oversights
+(`adapters/wlroots/README.md` sizes the patch series). Same caveat as
+above applies twice over: rig-verified, not yet WSLg-verified.
 
 ```
 Windows / DWM
@@ -55,6 +81,14 @@ adapters/hyprland/scripts/build-stack.sh
 # ...then install-wsl.md's remaining steps (launcher, Windows companion, config) — it's not skippable.
 ```
 
+For sway, the short version is genuinely short — nothing to patch, so the
+compositor can come from your distro:
+
+```sh
+sudo dnf install sway
+# ...then docs/install-wsl-sway.md's steps 3-5 (launcher, Windows companion, config).
+```
+
 ## Repository layout
 
 | Path | Purpose |
@@ -65,11 +99,12 @@ adapters/hyprland/scripts/build-stack.sh
 | `integration/bridge/` | Clipboard bridge — **not yet implemented**, deferred (see [Design stance](#design-stance)) |
 | `integration/windows/` | The Windows companion: `super-router.ps1` (keyboard routing), `winmode.ps1` + the `winmode` bash wrapper (fullscreen/windowed/minimize), autostart |
 | `integration/keymap/` | Shared xkb keymap |
-| `integration/config/` | Shipped Hyprland config (`source =` from your own `hyprland.conf`) |
+| `integration/config/` | Shipped config snippets, one per family (`source =` from your own `hyprland.conf`, `include` from your own sway `config`) |
 | `adapters/hyprland/patches/aquamarine/` | Committed patch files against pinned aquamarine |
 | `adapters/hyprland/patches/hyprland/` | Committed patch files against pinned Hyprland |
 | `adapters/hyprland/scripts/` | Build scripts for the aquamarine/Hyprland adapter |
-| `tools/parity-rig/` | Headless Weston rig that reproduces WSLg's no-dmabuf constraint for dev-machine testing |
+| `adapters/wlroots/` | The sway/wlroots adapter: family overview, pinned `sources.lock`, fetch/build scripts — no `patches/` directory, v1 has none |
+| `tools/parity-rig/` | Headless Weston rig that reproduces WSLg's no-dmabuf constraint for dev-machine testing, plus one end-to-end battery per family |
 | `recipes/` | Small standalone fixes (xdg-open, fontconfig) plus, eventually, distribution recipes (COPR/AUR/winget) |
 
 ## Design stance
@@ -93,9 +128,12 @@ carries a "what this touches" table and uninstall steps —
 
 ## Roadmap
 
-wlroots (Sway, river, Wayfire, labwc) is next — first after this Hyprland
-adapter lands, since wlroots already has a nested backend built in and
-this needs only the integration layer, not compositor patches. Full
-adapter and distribution roadmap: [`docs/roadmap.md`](docs/roadmap.md).
+wlroots was next, and sway is now in as v1 — the prediction that it would
+need only the integration layer held: zero compositor patches. What
+follows is the wlroots v2 series (GPU rendering plus the Xwayland `-shm`
+one-liner), and the rest of the family — river, Wayfire, labwc — which
+are the same launcher with a different config pack and are
+community-contributable now that sway has landed. Full adapter and
+distribution roadmap: [`docs/roadmap.md`](docs/roadmap.md).
 
 License: MIT

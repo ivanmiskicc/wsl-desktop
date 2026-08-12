@@ -11,6 +11,13 @@ It never touches the real `wayland-1` desktop session. Every number below is
 from an actual run captured this session (`build/rig/e2e-fixround1-final.log`,
 gitignored — reproduce with the same command).
 
+**Scope note (added with the wlroots adapter).** §§1–8 are the
+aquamarine/Hyprland family and are unchanged. §9 and §10 cover the second
+family — unpatched sway on wlroots — which has its own suite
+(`tools/parity-rig/e2e-sway.sh`) and its own golden-device list. Neither
+family has had its real-WSLg pass yet; §6 and §10 are the two itemized
+accountings of what that leaves open.
+
 ## 1. Result: 15/16 checks PASS, 1 XFAIL, 0 FAIL, ~58s total
 
 ```
@@ -325,3 +332,109 @@ committed state. All three: 15 PASS + 1 XFAIL + 0 FAIL, exit 0, ~58s, and
 `ps -eo pid,cmd` / `rig.sh status` confirmed zero leftover `Hyprland`/
 `timeout`/`weston` processes and the rig fully stopped after every run,
 including the aborted one. `shellcheck -x -S style` (full severity) clean.
+
+## 9. wlroots/sway v1 — the second family's e2e results
+
+Different suite, different compositor, same rig and same vocabulary:
+`tools/parity-rig/e2e-sway.sh` (parallel to `e2e.sh` rather than a flag on
+it — sway shares almost none of `e2e.sh`'s machinery, and branching the
+standing Hyprland gate to accommodate a second compositor would have meant
+editing the very file that gate protects). Run it yourself the same way:
+`tools/parity-rig/e2e-sway.sh`, no arguments, no sudo.
+
+**Result: 16 PASS + 1 XFAIL + 0 FAIL, exit 0** — against the *unpatched*
+pinned pair (sway `1.12`, wlroots `0.20.2`), zero compositor patches on
+disk. The run these numbers come from was captured at commit `05df324`
+with a clean working tree; its transcript is preserved at
+`.superpowers/sdd/2026-08-11-wlroots-adapter-v1/task5-evidence/e2e-sway-run.txt`
+(the `.superpowers/` workspace is gitignored, like `build/rig/` above —
+the reproduce command is what travels, not the log). Summary block,
+verbatim from lines 28–46 of that file, elided only in the long evidence
+strings:
+
+```
+build-check          PASS  sway version 1.12-8886939 ...; patches on disk: wlroots=0 (unpatched by design)
+rig-start            PASS  headless, 1600x900 ...
+assert-baseline      PASS  no dmabuf global, wl_shm/wl_compositor/xdg_wm_base announced (matches WSLg)
+sway-launched        PASS  pid=1865093 (identity-checked as .../build/prefix/bin/sway) ...
+alive-20s            PASS  still running 20s after launch
+swaymsg-responds     PASS  1.12-8886939 (Aug 11 2026, branch 'HEAD')
+outputs-host-size    XFAIL output WL-1 is 1280x720; rig requested 1600x900 — differ BY DESIGN ...
+true-idle-window     PASS  0 new wl_surface.attach over a 5s quiet window (attach count held at 2)
+liveness-client-map  PASS  attach count 2 -> 5 when a client mapped (pid=1869486, identity-checked) ...
+damage-sample        PASS  6 rects; smallest 0.01% of frame (82px of 921600px), largest 400472px < full frame ...
+clean-shutdown       PASS  swaymsg exit -> exit_status=0 core_dump_lines=0
+generated-mode-line  PASS  config carried 'output * mode 1600x900' ...: output came up exactly 1600x900 AND presented 2 buffer(s) ...
+mode-line-refresh-trap PASS control holds: 'output * mode 1600x900@60Hz' presents 0 buffers while IPC still answers (alive-but-blank) ...
+restart-survival-3x  PASS  3/3 start+clean-exit cycles in one rig session
+dirty-restart-kill9  PASS  identity-checked kill -9 mid-run confirmed dead ... fresh instance launched+answered IPC+exited cleanly
+no-leftover-processes PASS no sway and no weston-terminal still running (identity-resolved via /proc/<pid>/exe, never by name) ...
+rig-stop-clean       PASS  no pid, no socket, status reports not running
+[e2e-sway] ALL CHECKS PASSED (16 passed, 1 known-limitation xfail)
+```
+
+Five of these are worth reading twice:
+
+- **`build-check`: `patches on disk: wlroots=0`.** The zero-patch thesis
+  is not a claim about intent, it is a counted property of the shipped
+  tree — and the compositor that produced every other line here is stock
+  upstream.
+- **`generated-mode-line` and `mode-line-refresh-trap` are the two checks
+  no Hyprland-side suite has**, and they exist because of the worst
+  failure this project has found: a mode line with a refresh rate makes
+  wlroots' backend reject the mode, sway disable its only output, and the
+  session run *alive-but-blank* — IPC answering, clients in the tree,
+  zero buffers ever presented (`docs/traps.md` #15). Measured both ways in
+  one run: `output * mode 1600x900` → exactly 1600×900, 2 buffers
+  presented; `output * mode 1600x900@60Hz` → 0 buffers. The
+  refresh-trap check is written to XFAIL rather than FAIL if a future
+  wlroots ever gains refresh support.
+- **`outputs-host-size` is XFAIL for a *different* reason than `e2e.sh`'s
+  same-named check.** There, weston's headless shell never tells the
+  compositor a size. Here, that is still true, but the interesting half is
+  that it is not a structural limitation at all: with a mode directive the
+  size is honored exactly, which the check above proves. Host-size
+  *tracking* — the thing the Hyprland path can only XFAIL — actually works
+  on this path; what remains unverified is the Windows query that feeds it.
+- **The idle floor is exactly 0**, with no clients and with a static
+  client. Task 3's earlier "~191 attaches/5s steady" was its scrolling
+  test client, not a floor.
+- **Liveness had to change stimulus.** `e2e.sh` nudges the cursor; the
+  headless rig advertises no `wl_seat`, so sway's `seat0` has capabilities
+  0 and cursor commands succeed while damaging nothing. A mapped client is
+  the only stimulus that produces frames here, and it is spawned with
+  `WAYLAND_DEBUG` stripped so its own protocol stream cannot inflate the
+  attach count.
+
+Same session, same tree, no regressions elsewhere: `e2e.sh` (Hyprland)
+15 PASS + 1 XFAIL, exit 0 (`task5-evidence/e2e-hyprland-run.txt:43-44`);
+`tests/launcher-dryrun.sh` — the refactor gate, file untouched — 47/47;
+`tests/launcher-sway-dryrun.sh` 36/36
+(`task5-evidence/dryrun-suites.txt:104,183`). Both dry-run suites were
+re-run again after this task's one-line change to the sway launcher's
+error message and still report 47/47 and 36/36
+(`task6-evidence/dryrun-suites-after-repoint.txt`).
+
+What §9 does **not** cover, and should not be read as covering: the stock
+distro-package path. Every number above is the pinned pair built from
+source. Fedora's `sway-1.10.1` was checked only to the extent that the
+shipped config pack, a launcher-shaped generated file, and the whole
+copy-the-default-config-and-`include` arrangement validate clean on it
+(`task6-evidence/config-pack-on-stock-sway.txt`); no rig battery has been
+run against a distro binary.
+
+## 10. sway-specific golden-device list
+
+§6 is the Hyprland family's list. These are the wlroots/sway items — all
+of them blocked on the same missing thing, a real Windows host running a
+real WSLg session.
+
+| Item | Why unreachable here | What is known instead |
+|------|----------------------|------------------------|
+| Unpatched sway presenting through **real WSLg** (not the rig's weston) | The rig reproduces WSLg's *protocol surface* (no dmabuf, `wl_shm`, no `wl_seat`), not WSLg itself: no RAIL, no RDP transport, no msrdc client | §9's whole battery, against that surface — the zero-patch thesis holds there with 1536 attaches on sway's own stream in Task 3's long run |
+| `WLR_RENDERER=pixman` over the RDP hop | The rig's weston re-encodes nothing and has no peer; WSLg's Weston re-encodes every frame for the RDP client, at whatever cadence msrdc negotiates | Rig-side only: damage is genuinely per-region (smallest rect 82px, 0.01% of frame), idle floor exactly 0. Whether that translates into acceptable interactive latency through the encode+decode hop is unmeasured |
+| XWayland-disabled **UX** — what a user actually sees when an X11-only app is started on sway v1 | Requires a real session and a real X11 app; and the reason the directive is there at all (wlroots spawning Xwayland with no `-shm`) can only be reproduced against a genuinely dmabuf-less *host* | The directive itself is verified: sway refuses to change it on reload ("xwayland can only be enabled/disabled at launch"), so v1's config decision cannot be flipped out from under the user at runtime. The failure it prevents is inferred from H3's Hyprland-side evidence, not observed on wlroots |
+| `restore-window.ps1` actually **finding** the `wlroots - WL-1` window | No Windows host; `powershell.exe` is not reachable from this machine at all | Verified as far as it can be: the title string comes from the real `set_title` request in Task 3's wire log, and the launcher is proven to pass it through `wsl-common.sh` to the `.ps1` as `-TitlePattern` (dry-run assertions + a live `pwsh` parameter-binding check). Parameter passing is verified; window finding is not |
+| `winmode`'s **two-argument** path on real Windows (`winmode <mode> '<pattern>'` → `winmode.ps1 -TitlePattern`) | Same — the wrapper's job is to call `powershell.exe` | The wrapper's one-argument shape is byte-identical to before the parameter existed (so the Hyprland path provably cannot regress), the two-argument shape is exercised in the sway suite, and a quoted argument survives sway's config `exec` parser (measured against sway 1.12) |
+| The refresh-rate trap (`docs/traps.md` #15) on real WSLg | Never observed outside the rig | Believed environment-independent *by construction*: wlroots' `output_test()` rejects a nonzero-refresh custom mode before any host interaction happens, so no property of the host can change the answer. Still listed here — "the source says it cannot depend on the host" is an argument, not a measurement, and this one costs a single launch to confirm |
+| Host-mode tracking end to end (Windows primary display → `get-display-mode.ps1` → generated `output * mode`) | The Windows half of the chain does not exist here | The Linux half is measured: a generated `output * mode 1600x900` yields exactly 1600×900 back from `swaymsg -t get_outputs`. What the query returns on a real multi-monitor / mixed-DPI Windows setup is untested, as is the `WSLDESK_MODE` escape hatch's ergonomics when it is wrong |
