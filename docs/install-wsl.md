@@ -9,6 +9,12 @@ kernel module, registering a library path, joining a group) are called out
 individually below as commands YOU run by hand; nothing in this repo ever
 runs them for you.
 
+This is the **Hyprland** family's walkthrough. For sway and the rest of
+the wlroots family — stock upstream, zero patches, CPU-rendered — see
+[`docs/install-wsl-sway.md`](install-wsl-sway.md) instead; the two share
+the Windows companion, the keymap and the `WSLDESK_HOME` helpers, and
+that document links back here for each shared half.
+
 Every step notes what it creates/changes and how to remove it again — see
 [Uninstall](#uninstall-everything-from-this-doc) at the end for the full
 inventory in one place. Nothing here starts anything automatically the
@@ -248,6 +254,22 @@ Hyprland's keybinds call, step 8) resolves `winmode.ps1` relative to its
 own location, not via `WSLDESK_HOME`, so both must stay in the same
 directory.
 
+> **Steps 5 and 6 are one version-locked set. Upgrade them together.**
+> `wsl-common.sh` passes `-TitlePattern` to `restore-window.ps1` and
+> (through the `winmode` wrapper) to `winmode.ps1` on every launch. Those
+> parameters were added in this release, alongside the sway adapter. Copy a
+> new `wsl-common.sh` next to a v0.1-era `restore-window.ps1` or
+> `winmode.ps1` and PowerShell rejects the call as an unknown parameter —
+> and since the restore loop runs backgrounded with its output discarded,
+> you get no error at all: Hyprland starts, the WSLg window silently stays
+> minimized, and the `winmode` keybinds do nothing. The set is
+> `~/.local/bin/hyprland`, `~/.local/bin/wsl-common.sh`, and all four files
+> in `~/.local/share/wsl-desktop/` (`restore-window.ps1`, `winmode.ps1`,
+> `winmode`, `get-display-mode.ps1`). Re-run both steps' `cp` commands
+> whenever you update the repo. If you also installed the sway launcher
+> (`docs/install-wsl-sway.md` step 3), it copies from these same source
+> files and belongs to the same set — one pass covers both.
+
 ## 7. Install the Windows companion
 
 `super-router.ps1` (the keyboard router that gets Super/Alt-Tab/Alt-F4/
@@ -265,12 +287,27 @@ cp integration/keymap/wsl-keymap.xkb    ~/.config/hypr/wsl-keymap.xkb
 cp integration/config/hyprland-wsl.conf ~/.config/hypr/hyprland-wsl.conf
 ```
 
-Then, in your own `~/.config/hypr/hyprland.conf` (create it if you don't
-have one yet), add:
+Then, in your own `~/.config/hypr/hyprland.conf`, add:
 
 ```
 source = ~/.config/hypr/hyprland-wsl.conf
 ```
+
+If you don't have that file yet, don't write one from scratch: Hyprland
+generates its own default config at that exact path the first time it
+starts without one. Let it, then append the `source =` line to what it
+wrote.
+
+That is deliberate, and it is the whole shipped-appearance stance in one
+step. What you run is **Hyprland's own default look**, unmodified, plus
+this project's WSL wiring as a single sourced snippet — the keymap, the
+router binds, the `winmode` binds, and the launcher's generated monitor
+rule. `hyprland-wsl.conf` sets no colors, fonts, gaps, animations, bar or
+wallpaper, and replaces nothing you already had; the sway adapter's
+snippet follows the same rule one compositor over
+(`docs/install-wsl-sway.md` step 5). Taste is yours to bring; only the
+load-bearing WSL machinery is ours to ship. See
+`docs/discussions/convenience-vs-freedom.md`, decided position #4.
 
 `hyprland-wsl.conf` itself sources a THIRD file,
 `~/.config/hypr/wsl-generated.conf` — don't create that one yourself, the
@@ -403,13 +440,14 @@ software rendering).
 | `/etc/ld.so.conf.d/wsl-desktop.conf` | system, `sudo`-owned | 3 |
 | `/etc/modules-load.d/vgem.conf` | system, `sudo`-owned | 4 |
 | `video` group membership | system account state | 4 |
-| `recipes/wsl-dri-udev` (if installed) | see its own README | 4 |
-| `~/.local/bin/hyprland`, `~/.local/bin/wsl-common.sh` | your `PATH` | 5 |
-| `~/.local/share/wsl-desktop/` (4 files) | `WSLDESK_HOME` | 6 |
+| The `wsl-dri-udev` recipe's rule (if installed) | `/etc/udev/rules.d/99-wsl-dri.rules` — system, `sudo`-owned (the copy under `recipes/` goes with the clone, row 1) | 4 |
+| `~/.local/bin/hyprland`, `~/.local/bin/wsl-common.sh` | your `PATH` dir — `wsl-common.sh` is shared with the sway launcher, keep it if that one stays | 5 |
+| `~/.local/share/wsl-desktop/` (`get-display-mode.ps1`, `restore-window.ps1`, `winmode.ps1`, `winmode`) | `WSLDESK_HOME` — shared with the sway adapter, keep it if that one stays | 6 |
 | Windows companion (`super-router.ps1` etc.) | Windows-side, see its own doc | 7 |
 | `~/.config/hypr/wsl-keymap.xkb`, `~/.config/hypr/hyprland-wsl.conf`, `~/.config/hypr/wsl-generated.conf` | your Hyprland config dir | 8 |
-| `source = ...` line in your own `hyprland.conf` | your own file (your own edit) | 8 |
-| `recipes/xdg-open-shim`, `recipes/fontconfig` (if installed) | see their own READMEs | 8 |
+| `source = ...` line in your own `hyprland.conf` | inside `~/.config/hypr/hyprland.conf` (your own file, your own edit) | 8 |
+| The `xdg-open-shim` recipe's shim (if installed) | `~/.local/bin/xdg-open` — see its own README | 8 |
+| The `fontconfig` recipe's rule (if installed) | `~/.config/fontconfig/conf.d/99-wsl-cleartype.conf` — see its own README | 8 |
 
 ```sh
 # 2: build artifacts (only if you're removing the whole checkout)
