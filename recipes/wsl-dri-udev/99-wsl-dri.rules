@@ -1,0 +1,17 @@
+# 99-wsl-dri.rules — canonical group ownership for WSL's /dev/dri/* nodes.
+#
+# The kernel hands out default GIDs (39, 108) for /dev/dri/card*/
+# renderD* that happen to line up with the 'video'/'render' group names
+# on Fedora-like distros but map to unrelated groups (e.g. 'irc',
+# 'netdev') on Ubuntu — so a plain 'sudo usermod -aG video' can silently
+# do nothing there, even though it's exactly what the launcher's own
+# step 2 recommends. This rule pins ownership explicitly instead of
+# relying on whatever GID the kernel happened to default to.
+#
+# Technique credit: techneut92/wsl-gnome-rdp-installer (MIT),
+# extras/wsl-dri-udev.rules — see
+# docs/research/competitor-audit-techneut92.md item #7. This is our own,
+# independently written 3-line port of the same insight, not a copy.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="video", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", GROUP="render", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="controlD[0-9]*", GROUP="video", MODE="0660"

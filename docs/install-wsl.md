@@ -192,6 +192,13 @@ the distro's shell session is not enough. The launcher itself
 still missing when it starts, but the persistent `modules-load.d` route
 above means you only deal with this once.
 
+**On Ubuntu (WSL's default distro),** `usermod -aG video` can silently do
+nothing: Ubuntu's kernel hands out different default GIDs for
+`/dev/dri/card*` than Fedora's do, so the node may not actually belong to
+`video` at all. The launcher detects this and names the node's real
+owning group when it's unreadable; if that group is neither `video` nor
+`render`, see `recipes/wsl-dri-udev/` for the udev rule that fixes it.
+
 ## 5. Install the launcher
 
 ```sh
@@ -394,7 +401,7 @@ software rendering).
 | Windows companion (`super-router.ps1` etc.) | Windows-side, see its own doc | 7 |
 | `~/.config/hypr/wsl-keymap.xkb`, `~/.config/hypr/hyprland-wsl.conf`, `~/.config/hypr/wsl-generated.conf` | your Hyprland config dir | 8 |
 | `source = ...` line in your own `hyprland.conf` | your own file (your own edit) | 8 |
-| `recipes/xdg-open-shim`, `recipes/fontconfig` (if installed) | see their own READMEs | 8 |
+| `recipes/xdg-open-shim`, `recipes/fontconfig`, `recipes/wsl-dri-udev` (if installed) | see their own READMEs | 4, 8 |
 
 ```sh
 # 2: build artifacts (only if you're removing the whole checkout)
