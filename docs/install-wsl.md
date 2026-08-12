@@ -255,14 +255,18 @@ own location, not via `WSLDESK_HOME`, so both must stay in the same
 directory.
 
 > **Steps 5 and 6 are one version-locked set. Upgrade them together.**
-> `wsl-common.sh` passes `-TitlePattern` to `restore-window.ps1` and
-> (through the `winmode` wrapper) to `winmode.ps1` on every launch. Those
-> parameters were added in this release, alongside the sway adapter. Copy a
-> new `wsl-common.sh` next to a v0.1-era `restore-window.ps1` or
-> `winmode.ps1` and PowerShell rejects the call as an unknown parameter —
-> and since the restore loop runs backgrounded with its output discarded,
-> you get no error at all: Hyprland starts, the WSLg window silently stays
-> minimized, and the `winmode` keybinds do nothing. The set is
+> `wsl-common.sh` calls both `restore-window.ps1` and `winmode.ps1`
+> directly, with `-TitlePattern`, on every launch. Those parameters were
+> added in this release, alongside the sway adapter. Copy a new
+> `wsl-common.sh` next to a v0.1-era `restore-window.ps1` or `winmode.ps1`
+> and PowerShell rejects the call as an unknown parameter — and since the
+> restore loop runs backgrounded with its output discarded, you get no
+> error at all: Hyprland starts and the WSLg window silently stays
+> minimized. Your `winmode` keybinds keep working (step 8 binds them
+> through the `winmode` wrapper in its one-argument form, which passes no
+> `-TitlePattern` at all); what you lose is the launcher's automatic
+> restore-then-fullscreen handoff, so you land on a minimized window with
+> working keys rather than a broken session. The set is
 > `~/.local/bin/hyprland`, `~/.local/bin/wsl-common.sh`, and all four files
 > in `~/.local/share/wsl-desktop/` (`restore-window.ps1`, `winmode.ps1`,
 > `winmode`, `get-display-mode.ps1`). Re-run both steps' `cp` commands
@@ -446,6 +450,7 @@ software rendering).
 | Windows companion (`super-router.ps1` etc.) | Windows-side, see its own doc | 7 |
 | `~/.config/hypr/wsl-keymap.xkb`, `~/.config/hypr/hyprland-wsl.conf`, `~/.config/hypr/wsl-generated.conf` | your Hyprland config dir | 8 |
 | `source = ...` line in your own `hyprland.conf` | inside `~/.config/hypr/hyprland.conf` (your own file, your own edit) | 8 |
+| `~/.config/hypr/hyprland.conf` itself | your Hyprland config dir — only if Hyprland generated it for this install (step 8) and you want nothing of it left; keep it if it was already yours | 8 |
 | The `xdg-open-shim` recipe's shim (if installed) | `~/.local/bin/xdg-open` — see its own README | 8 |
 | The `fontconfig` recipe's rule (if installed) | `~/.config/fontconfig/conf.d/99-wsl-cleartype.conf` — see its own README | 8 |
 

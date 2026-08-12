@@ -48,7 +48,10 @@ build and verify against.
   sway** — confirmed by reading `backend/wayland/backend.c` and
   `render/pixman/renderer.c` directly. The adapter's own work is entirely
   the integration layer: launcher env vars, sway config generation
-  (`output <name> mode <W>x<H>[@<Hz>]`, `input * xkb_file <path>`), and a
+  (`output * mode <W>x<H>` — the wildcard, and **no refresh rate**: a rate
+  here makes wlroots reject the custom mode and sway disable its only
+  output while still reporting success, `docs/traps.md` #15 — plus
+  `input * xkb_file <path>`), and a
   parity-rig runner — no compositor source changes, no COPR build required
   to ship v1.
 

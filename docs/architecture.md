@@ -17,17 +17,45 @@ WSL's kernel ships `CONFIG_DRM_VGEM=m`. Running `modprobe vgem` (a documented st
 
 ## The launcher's responsibilities
 
-The launcher, in order:
+`integration/launcher/hyprland`, in order:
 
 1. Refuses to start without `WAYLAND_DISPLAY` set.
-2. Documents the vgem modprobe step for the user (never runs it itself).
-3. Ensures `/tmp/.X11-unix` is a real directory and bind-mounts it.
-4. Exports the AQ envs.
-5. Queries host display mode via `EnumDisplaySettings`.
-6. Probes cursor configuration.
-7. Auto-detects the GPU.
-8. Restores windows via PowerShell.
-9. Execs `start-hyprland`.
+2. Loads vgem if `/dev/dri/card0` is missing — `sudo -n modprobe vgem`,
+   which never prompts and never blocks the launch. On failure it prints
+   the permanent fix (`/etc/modules-load.d/vgem.conf` + `wsl --shutdown`)
+   and a sudoers rule, and carries on. If the node exists but isn't
+   readable, it names the group that *actually* owns it rather than
+   assuming `video`, because WSL's default DRI GIDs map to unrelated
+   groups on Ubuntu.
+3. Converges `/tmp/.X11-unix` on a real, writable 1777 directory,
+   whichever of four layouts it finds. Only two of the four bind-mount
+   anything: WSLg's original symlink (replaced with a real directory, with
+   WSLg's socket directory bound back inside) and a read-only mount, the
+   Ubuntu 26.04+ layout (bound aside to preserve its sockets, a fresh
+   tmpfs stacked over the path, then every preserved entry bound back in
+   individually). An absent path is a plain `mkdir`, and a writable
+   directory with the wrong mode is a plain `chmod` — no mount in either.
+4. Exports `AQ_NO_KMS_REQUIREMENT` and `AQ_DRM_DEVICES`.
+5. Queries the Windows primary display's mode via `EnumDisplaySettings`
+   (`get-display-mode.ps1`), unless `WSLDESK_MODE` overrides it, and
+   exports it as `AQ_WAYLAND_MODE`.
+6. Probes `libaquamarine.so` for the dumb-allocator marker and writes
+   `~/.config/hypr/wsl-generated.conf` (monitor + cursor blocks) from what
+   it finds.
+7. Auto-detects the GPU: d3d12 when `/dev/dxg` and the driver are both
+   present, llvmpipe otherwise.
+8. Backgrounds a retry loop that un-minimizes and positions the WSLg host
+   window (`restore-window.ps1`), then hands off to `winmode.ps1` for
+   borderless fullscreen.
+9. Execs `start-hyprland` if it is on `PATH`, otherwise `Hyprland`.
+
+`integration/launcher/sway` (the wlroots family) is a shorter list on the
+same plumbing, `integration/launcher/wsl-common.sh`: steps 1, 5 and 8, plus
+`WLR_BACKENDS=wayland`/`WLR_RENDERER=pixman`, its own generated config, and
+`exec sway`. It has no steps 2, 3, 6 or 7 — pixman is a CPU renderer that
+needs no DRM node, and v1 ships `xwayland disable`, so there is nothing to
+modprobe, no group to join, no X11 socket to converge and no GPU to pick.
+See `adapters/wlroots/README.md`.
 
 ## Windows companion
 

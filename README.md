@@ -58,13 +58,15 @@ Windows / DWM
 
 ## How it works
 
-Three key insights make this possible:
+Three key insights make the **Hyprland/aquamarine** family possible:
 
 1. WSLg advertises wl_compositor/wl_shm/wl_seat/xdg_wm_base but NO zwp_linux_dmabuf_v1; upstream aquamarine's Wayland backend hard-requires dmabuf; the fix is teaching aquamarine to present through wl_shm, not a middleman compositor.
 2. WSL's kernel ships CONFIG_DRM_VGEM=m; `modprobe vgem` gives /dev/dri/card0, the DRM node aquamarine's allocator needs; dumb buffers work only on the primary node.
 3. /dev/dxg is not DRM and never will be the allocator, but Mesa's d3d12 gallium driver can be the renderer — allocator + renderer must be the same driver or buffer import fails; vgem stays the device, d3d12 becomes the driver on it.
 
-Prior art exists but ships none of the hard parts: jordankoehn/sway-wsl2, the GNOME-nested gist, and the tdcosta100 XWayland-as-Xorg gist are all inferior workarounds, and Hyprland discussion #4333 called a real, non-nested compositor on WSLg impossible. This stack runs it anyway — at 119Hz, with a measured 2.05x GPU speedup (57.9 vs 28.4 FPS in es2gears with effects on).
+All three are aquamarine-specific, and so is the performance figure below. The **wlroots/sway** family gets there by a different route and needs none of them: wlroots' nested Wayland backend already presents through wl_shm when the host offers no dmabuf, and its pixman renderer draws on the CPU, so it needs no DRM node, no vgem, and **no patches at all** — the adapter is a launcher, a config snippet and rig coverage. What it does not have yet is GPU rendering or Xwayland; both are v2, and `adapters/wlroots/README.md` sizes the patch series for each.
+
+Prior art exists but ships none of the hard parts. Hyprland discussion #4333 called a real, non-nested compositor on WSLg impossible; this stack runs one anyway — at 119Hz, with a measured 2.05x GPU speedup (57.9 vs 28.4 FPS in es2gears with effects on), both figures from the Hyprland path. The GNOME-nested gist and the tdcosta100 XWayland-as-Xorg gist remain workarounds around the problem rather than solutions to it. jordankoehn/sway-wsl2 is the exception worth naming properly: it is real, still-maintained, zero-patch prior art in the family this project's second adapter now also ships, and it ships a clipboard sync this project has deferred. It runs Sway nested in a window and remaps Super through PowerToys, where this adapter drives the WSLg host window into borderless fullscreen and captures Super at the Windows message loop — `adapters/wlroots/README.md` credits and differentiates it in full.
 
 ## Quickstart
 

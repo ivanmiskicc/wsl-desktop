@@ -174,14 +174,17 @@ call — resolves `winmode.ps1` relative to *itself*, not via
 `WSLDESK_HOME`.
 
 > **These six files are one version-locked set. Upgrade them together.**
-> `wsl-common.sh` passes `-TitlePattern` to both `restore-window.ps1` and
-> (through the `winmode` wrapper) `winmode.ps1` on every launch, for both
-> compositor families. Those parameters were added in this release. Copy a
+> `wsl-common.sh` calls both `restore-window.ps1` and `winmode.ps1`
+> directly, with `-TitlePattern`, on every launch, for both compositor
+> families. Those parameters were added in this release. Copy a
 > new `wsl-common.sh` next to a v0.1-era `restore-window.ps1` or
 > `winmode.ps1` and PowerShell rejects the call outright as an unknown
 > parameter — and because the restore loop runs backgrounded with its
-> output discarded, nothing is printed: the compositor starts, the WSLg
-> window silently stays minimized, and `winmode` keybinds do nothing. The
+> output discarded, nothing is printed: the compositor starts and the WSLg
+> window silently stays minimized. On sway your `winmode` keybinds die
+> too, unlike on the Hyprland path — step 3's binds call the `winmode`
+> wrapper with the window-title pattern as a second argument, and that is
+> exactly the argument the old `winmode.ps1` has no parameter for. The
 > set is `~/.local/bin/sway-wsl` (and/or `~/.local/bin/hyprland`),
 > `~/.local/bin/wsl-common.sh`, `~/.local/share/wsl-desktop/restore-window.ps1`,
 > `winmode.ps1`, `winmode` and `get-display-mode.ps1`. Re-run all of the
