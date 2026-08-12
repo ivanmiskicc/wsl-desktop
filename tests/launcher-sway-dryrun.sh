@@ -121,6 +121,28 @@ run_launcher() {
   LAST_STDERR="$(cat -- "${err_file}")"
 }
 
+# assert_no_refresh_rate_in_mode <label> — the one assertion here whose
+# failure mode is invisible everywhere else. sway's parser accepts
+# `output * mode 1920x1080@60Hz` and `sway --validate` passes it, but
+# wlroots' wayland backend rejects any custom mode with a nonzero refresh
+# ("Refresh rates are not supported", backend/wayland/output.c's
+# output_test), and sway answers that rejection by DISABLING the only
+# output while still logging "Commit of 1 outputs succeeded" — a
+# compositor that runs, answers IPC, and never presents a frame. Measured
+# both ways on the parity rig; tools/parity-rig/e2e-sway.sh's
+# generated-mode-line and mode-line-refresh-trap checks are the runtime
+# half of this guard. So: the mode directive must carry a WxH and nothing
+# else, however tempting the queried @Hz is.
+assert_no_refresh_rate_in_mode() {
+  local label="$1" offending
+  offending="$(grep -oE 'output \* mode [0-9]+x[0-9]+@[^;)]*' <<<"${LAST_STDOUT}" || true)"
+  if [[ -z "${offending}" ]]; then
+    record PASS "${label}: mode directive carries no refresh rate" "no 'output * mode WxH@...' in the announced config"
+  else
+    record FAIL "${label}: mode directive carries no refresh rate" "found: ${offending} — wlroots' wayland backend rejects a nonzero refresh and sway disables the output in response (alive-but-blank)"
+  fi
+}
+
 # assert_no_generated_config <label> — the dry-run contract's central
 # promise: this file must never exist afterward.
 assert_no_generated_config() {
@@ -251,11 +273,13 @@ test_normal_run() {
     record FAIL "normal: mode query is announced, not executed" "stdout=${LAST_STDOUT}"
   fi
 
-  if grep -qxF "ACTION write ${LAST_HOME}/.config/sway/wsl-generated.conf (output * mode 1920x1080@60Hz; xkb_file directive commented out — ${LAST_HOME}/.config/sway/wsl-keymap.xkb is not installed)" <<<"${LAST_STDOUT}"; then
-    record PASS "normal: config write announced with the sway-syntax mode" "output * mode 1920x1080@60Hz"
+  if grep -qxF "ACTION write ${LAST_HOME}/.config/sway/wsl-generated.conf (output * mode 1920x1080, host refresh 60Hz deliberately omitted; xkb_file directive commented out — ${LAST_HOME}/.config/sway/wsl-keymap.xkb is not installed)" <<<"${LAST_STDOUT}"; then
+    record PASS "normal: config write announced with the sway-syntax mode" "output * mode 1920x1080 (no refresh rate)"
   else
     record FAIL "normal: config write announced with the sway-syntax mode" "stdout=${LAST_STDOUT}"
   fi
+
+  assert_no_refresh_rate_in_mode "normal"
 
   # The restore loop is shared with the Hyprland launcher but must carry
   # sway's own window title. wlroots names its outputs WL-<n> (output.c
@@ -299,11 +323,15 @@ test_normal_run() {
 test_mode_override() {
   run_launcher "mode-override" WAYLAND_DISPLAY=wayland-0 WSLDESK_MODE=2560x1440@144
 
-  if grep -qF "output * mode 2560x1440@144Hz" <<<"${LAST_STDOUT}"; then
-    record PASS "WSLDESK_MODE override: used verbatim, with sway's Hz suffix" "present"
+  # The override's geometry is used verbatim; its refresh is parsed off and
+  # reported, never handed to sway (see assert_no_refresh_rate_in_mode).
+  if grep -qF "output * mode 2560x1440, host refresh 144Hz deliberately omitted" <<<"${LAST_STDOUT}"; then
+    record PASS "WSLDESK_MODE override: geometry used verbatim, refresh reported not applied" "present"
   else
-    record FAIL "WSLDESK_MODE override: used verbatim, with sway's Hz suffix" "stdout=${LAST_STDOUT}"
+    record FAIL "WSLDESK_MODE override: geometry used verbatim, refresh reported not applied" "stdout=${LAST_STDOUT}"
   fi
+
+  assert_no_refresh_rate_in_mode "WSLDESK_MODE override"
 
   if grep -qF "ACTION query the Windows primary display's real mode" <<<"${LAST_STDOUT}"; then
     record FAIL "WSLDESK_MODE override: query skipped entirely" "an ACTION line for the query still appeared"
@@ -375,7 +403,7 @@ test_keymap_present() {
 
   run_launcher "${label}" WAYLAND_DISPLAY=wayland-0
 
-  if grep -qxF "ACTION write ${home}/.config/sway/wsl-generated.conf (output * mode 1920x1080@60Hz; input * xkb_file ${home}/.config/sway/wsl-keymap.xkb)" <<<"${LAST_STDOUT}"; then
+  if grep -qxF "ACTION write ${home}/.config/sway/wsl-generated.conf (output * mode 1920x1080, host refresh 60Hz deliberately omitted; input * xkb_file ${home}/.config/sway/wsl-keymap.xkb)" <<<"${LAST_STDOUT}"; then
     record PASS "keymap present: xkb_file directive is written uncommented" "full ACTION line matched"
   else
     record FAIL "keymap present: xkb_file directive is written uncommented" "stdout=${LAST_STDOUT}"
