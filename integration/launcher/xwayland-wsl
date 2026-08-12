@@ -146,6 +146,27 @@ set -euo pipefail
 #   WSLDESK_TEST_PROC_NET_UNIX=<path>  stand in for /proc/net/unix
 #
 # ---------------------------------------------------------------------------
+# STEP NUMBERING
+# ---------------------------------------------------------------------------
+#
+# The step<N>_ function names below are this file's own reading order and do
+# NOT line up with the plan's Task 3 step list: the no-takeover ruling added a
+# step the plan never had (the scan), and departure 2 moves another. The
+# mapping, so a reviewer holding the plan can find things:
+#
+#   plan step                    here
+#   1 require_wslg               require_wslg (wsl-common.sh), called by main
+#   2 refuse a live DISPLAY      step2_refuse_nesting + step2_refuse_self_exec
+#                                (narrowed — see departure 1 below)
+#   – (new, from the ruling)     find_free_display, called by main
+#   3 auth cookie                step3_write_cookie
+#   4 spawn the server           step5_spawn_server
+#   5 export DISPLAY/XAUTHORITY  the two set_env calls in main
+#   6 window rule                step4_window_rule — runs EARLIER, departure 2
+#   7 keymap                     step7_keymap
+#   8 session command            step8_run_session
+#
+# ---------------------------------------------------------------------------
 # Two deliberate departures from the plan's Task 3 step list, both reported
 # to the controller rather than made quietly:
 #
@@ -249,9 +270,14 @@ KEYMAP_PROBE_KEYSYM="Super_L"
 # effects (src/config/legacy/ConfigManager.cpp handleWindowrule) — and
 # answers the old one-liner with "invalid field fullscreen: missing a
 # value". Asked of a live 0.56.2 instance rather than assumed, with the old
-# form kept as the control:
-# task3-evidence/15-windowrule-syntax.txt. `windowrulev2` is a hard error in
-# this version and must never appear anywhere in this project.
+# form kept as the control: task3-evidence/15-windowrule-syntax.txt.
+#
+# The other KEYWORD is dead too and must never appear anywhere in this
+# project: `windowrulev2` is still registered in 0.56.2, but only so it can
+# answer "windowrulev2 is deprecated. Correct syntax can be found on the
+# wiki." — measured in that same file, in both value forms, so the rejection
+# cannot be blamed on the value. Note it is rejected at EXIT 0, like every
+# other bad keyword here.
 #
 # A rule matching no window is invisible until a real Windows box, which is
 # why this string is mutation-tested in tests/launcher-x11shim-dryrun.sh.
@@ -465,6 +491,13 @@ assert_socket_is_ours() {
     err "Clients pointed at :${n} may reach that other server instead. Nothing has been signalled; investigate before trusting this session."
     return 0
   fi
+  # Why this is a true positive rather than an artefact of reading
+  # /proc/net/unix: an ACCEPTED (server-side) connection socket inherits the
+  # listener's path in that file, so a healthy server with clients attached
+  # shows several rows at the same path — but every one of those inodes is
+  # held by the listener's own process and therefore appears in the fd scan
+  # above. An inode at our path that is NOT ours is a different process's,
+  # which is exactly the contested case.
   if [[ -n "${theirs}" ]]; then
     err "another process is also bound to ${sock} (socket inode(s) ${theirs% }) alongside ours (${ours}) — :${n} is contested."
     return 0
@@ -541,9 +574,15 @@ cleanup() {
   # literally true rather than true-because-the-file-was-never-created: a
   # dry run names the cookie path it WOULD use without writing it, and must
   # not go on to unlink that path either.
+  #
+  # `|| true` on the removals themselves, not decoration: under `set -e` a
+  # bare `rm` here is the last command of the branch, so a failing unlink (an
+  # unwritable XDG_RUNTIME_DIR, say) would abort this trap and REPLACE the
+  # launcher's real exit status with rm's. Losing the session's status to a
+  # tidy-up failure would be a worse bug than the leftover file.
   if ! is_dry_run; then
-    [[ -n "${AUTH_FILE}" ]] && rm -f -- "${AUTH_FILE}"
-    [[ -n "${DISPLAY_FD_FILE}" ]] && rm -f -- "${DISPLAY_FD_FILE}"
+    if [[ -n "${AUTH_FILE}" ]]; then rm -f -- "${AUTH_FILE}" || true; fi
+    if [[ -n "${DISPLAY_FD_FILE}" ]]; then rm -f -- "${DISPLAY_FD_FILE}" || true; fi
   fi
   exit "${ec}"
 }

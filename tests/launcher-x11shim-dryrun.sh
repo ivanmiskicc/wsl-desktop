@@ -190,6 +190,16 @@ LAST_STDERR=""
 LAST_EXIT=0
 LAST_HOME=""
 LAST_RUNTIME=""
+FIXTURE_BEFORE=""
+
+# snapshot_dir <dir> — every entry as name:inode:mtime, sorted. The same shape
+# the real-/tmp/.X11-unix guard at the end of this file uses, and for the same
+# reason: it catches a file created, replaced or removed, and unlike a
+# `find -newer` comparison it does not quietly depend on two operations landing
+# in different clock ticks.
+snapshot_dir() {
+  find "$1" -mindepth 1 -maxdepth 1 -printf '%f:%i:%T@\n' 2>/dev/null | sort || true
+}
 
 # run_launcher <label> [VAR=VAL ...] [-- <launcher args>] — runs the launcher
 # under `env -i` with a minimal PATH (plus the stub bin), a fresh scratch HOME
@@ -210,6 +220,11 @@ run_launcher() {
     shift
   done
   [[ "${1:-}" == "--" ]] && shift
+
+  # Taken immediately before the launcher runs, so assert_no_side_effects
+  # compares against the fixture as the launcher found it rather than against
+  # a timestamp from whenever make_fixture happened to finish.
+  FIXTURE_BEFORE="$(snapshot_dir "${FIXTURE_DIR}")"
 
   env -i \
     PATH="${STUB_BIN}:/usr/bin:/bin" \
@@ -261,11 +276,11 @@ assert_no_side_effects() {
   else
     record FAIL "${label}: dry run wrote no auth cookie" "found: ${leftovers}"
   fi
-  sockets="$(find "${FIXTURE_DIR}" -maxdepth 1 -name 'X*' -newer "${FIXTURE_PROC}" -printf '%f ' 2>/dev/null || true)"
-  if [[ -z "${sockets}" ]]; then
-    record PASS "${label}: dry run created no X socket" "no new entry in the fixture socket dir"
+  sockets="$(snapshot_dir "${FIXTURE_DIR}")"
+  if [[ "${sockets}" == "${FIXTURE_BEFORE}" ]]; then
+    record PASS "${label}: dry run left the socket dir untouched" "name, inode and mtime identical before/after the run"
   else
-    record FAIL "${label}: dry run created no X socket" "found: ${sockets}"
+    record FAIL "${label}: dry run left the socket dir untouched" "before: ${FIXTURE_BEFORE} after: ${sockets}"
   fi
 }
 
@@ -643,6 +658,24 @@ test_scan_second_socket() {
   fi
 }
 
+test_scan_second_socket_listening() {
+  # The same X<N>_ socket as above, but LISTENING rather than a leftover file
+  # — the shape a live rootless Xwayland actually has, visible only in
+  # /proc/net/unix. It is the one case that needs the trailing underscore
+  # stripped before the display number can be read at all, and without this
+  # test that strip can be deleted with the suite staying green (the only
+  # other fixture carrying a bound_ entry has :1 taken three other ways).
+  make_fixture "underscore-proc" abstract:0 bound_:1
+  run_launcher "underscore-proc" WAYLAND_DISPLAY=wayland-0
+
+  assert_took_display "second socket X<N>_ in /proc" 2
+  if grep -q ":1 taken (listening-pathname-socket)" <<<"${LAST_STDERR}"; then
+    record PASS "scan: a LISTENING X<N>_ socket marks a display taken" "trail names the listening pathname socket for :1"
+  else
+    record FAIL "scan: a LISTENING X<N>_ socket marks a display taken" "stderr=${LAST_STDERR}"
+  fi
+}
+
 test_scan_stale_file_and_lock() {
   # The two weak signals on their own. Neither proves a live server, and both
   # are still respected: being conservative here costs a display number, and
@@ -799,10 +832,12 @@ test_window_rule_under_hyprland() {
 
   # The two syntaxes that do NOT work on the compositor this project builds.
   # Hyprland 0.56.2 answers the old one-liner with "invalid field fullscreen:
-  # missing a value" and windowrulev2 with a hard error — and hyprctl exits 0
-  # either way, so nothing else would notice (task3-evidence/15-).
+  # missing a value", and the windowrulev2 KEYWORD with "windowrulev2 is
+  # deprecated. Correct syntax can be found on the wiki." — both measured
+  # against the live compositor in task3-evidence/15-windowrule-syntax.txt,
+  # and hyprctl exits 0 for both, so nothing else would notice.
   if grep -qF 'windowrulev2' <<<"${LAST_STDOUT}"; then
-    record FAIL "window rule: never windowrulev2" "windowrulev2 is a hard error in Hyprland 0.56.2: ${LAST_STDOUT}"
+    record FAIL "window rule: never windowrulev2" "Hyprland 0.56.2 answers windowrulev2 with 'windowrulev2 is deprecated' and still exits 0: ${LAST_STDOUT}"
   else
     record PASS "window rule: never windowrulev2" "absent"
   fi
@@ -1087,6 +1122,7 @@ main() {
   test_scan_reason_names_the_abstract_socket_when_there_is_one
   test_scan_orphaned_bind
   test_scan_second_socket
+  test_scan_second_socket_listening
   test_scan_stale_file_and_lock
   test_scan_takes_zero_when_free
   test_scan_takes_the_lowest_free_below_a_taken_one
