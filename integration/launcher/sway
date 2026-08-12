@@ -75,7 +75,7 @@ WSLDESK_LOG_TAG="sway" # log()/err() prefix, read by wsl-common.sh
 WSLDESK_LAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 if [[ ! -r "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh" ]]; then
   echo "[sway] ERROR: wsl-common.sh is not next to this launcher (looked in '${WSLDESK_LAUNCHER_DIR}')." >&2
-  echo "[sway] ERROR: the two files install together — see docs/install-wsl.md step 5 (the sway walkthrough is Task 6)." >&2
+  echo "[sway] ERROR: the two files install together — see docs/install-wsl-sway.md step 3." >&2
   exit 1
 fi
 # shellcheck source-path=SCRIPTDIR
