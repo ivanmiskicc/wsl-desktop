@@ -258,17 +258,29 @@ test_normal_run() {
   fi
 
   # The restore loop is shared with the Hyprland launcher but must carry
-  # sway's own window title: wlroots names the toplevel, not aquamarine.
-  if grep -qF "restore-window.ps1 (find 'wlroots - WAYLAND*'" <<<"${LAST_STDOUT}"; then
-    record PASS "normal: window-restore loop uses the wlroots title pattern" "present"
+  # sway's own window title. wlroots names its outputs WL-<n> (output.c
+  # "WL-%zu"), so the toplevel is "wlroots - WL-1" — confirmed on the rig
+  # in task3-evidence/sway-wire.log. WAYLAND-<n> is aquamarine's naming;
+  # asserting the exact string is what keeps that confusion from shipping,
+  # since nothing else here would notice a pattern that matches no window.
+  if grep -qF "restore-window.ps1 (find 'wlroots - WL*'" <<<"${LAST_STDOUT}"; then
+    record PASS "normal: window-restore loop uses the wlroots WL-<n> title pattern" "present"
   else
-    record FAIL "normal: window-restore loop uses the wlroots title pattern" "stdout=${LAST_STDOUT}"
+    record FAIL "normal: window-restore loop uses the wlroots WL-<n> title pattern" "stdout=${LAST_STDOUT}"
   fi
 
   if grep -qF "aquamarine" <<<"${LAST_STDOUT}"; then
     record FAIL "normal: no aquamarine title pattern on the sway path" "found it in: ${LAST_STDOUT}"
   else
     record PASS "normal: no aquamarine title pattern on the sway path" "absent"
+  fi
+
+  # Belt and braces on the same fact: aquamarine's WAYLAND-<n> naming must
+  # not appear anywhere in the sway launcher's output either.
+  if grep -qF "WAYLAND" <<<"${LAST_STDOUT}"; then
+    record FAIL "normal: no WAYLAND-<n> output naming on the sway path" "found it in: ${LAST_STDOUT}"
+  else
+    record PASS "normal: no WAYLAND-<n> output naming on the sway path" "absent"
   fi
 
   if grep -qxF "ACTION exec sway" <<<"${LAST_STDOUT}"; then

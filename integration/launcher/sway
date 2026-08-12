@@ -75,7 +75,7 @@ WSLDESK_LOG_TAG="sway" # log()/err() prefix, read by wsl-common.sh
 WSLDESK_LAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 if [[ ! -r "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh" ]]; then
   echo "[sway] ERROR: wsl-common.sh is not next to this launcher (looked in '${WSLDESK_LAUNCHER_DIR}')." >&2
-  echo "[sway] ERROR: the two files install together — see docs/install-wsl-sway.md." >&2
+  echo "[sway] ERROR: the two files install together — see docs/install-wsl.md step 5 (the sway walkthrough is Task 6)." >&2
   exit 1
 fi
 # shellcheck source-path=SCRIPTDIR
@@ -99,10 +99,19 @@ KEYMAP_FILE="${HOME}/.config/sway/wsl-keymap.xkb"
 # wlroots' wayland backend titles its toplevel "wlroots - <output name>"
 # when the compositor doesn't override it, and sway doesn't
 # (build/src/wlroots/backend/wayland/output.c update_title(), reached with
-# title == NULL from the output's creation path). Hyprland's aquamarine
-# uses "aquamarine - WAYLAND-1" instead, which is why this is per-launcher
-# rather than a wsl-common.sh constant.
-WINDOW_TITLE_PATTERN="wlroots - WAYLAND*"
+# title == NULL from the output's creation path). Its output names are
+# WL-<n> off a per-backend counter — `snprintf(name, ..., "WL-%zu",
+# ++last_output_num)` at output.c:1124 — so the first output is WL-1 and
+# the title is "wlroots - WL-1". Observed, not just read: Task 3's wire
+# log caught the real set_title on the rig
+# (task3-evidence/sway-wire.log:52 -> `set_title("wlroots - WL-1")`, and
+# task3-evidence/get_outputs.json reports `"name": "WL-1"`).
+#
+# WAYLAND-<n> is aquamarine's convention, not wlroots' — that difference
+# is exactly why the pattern is per-launcher rather than a shared
+# constant, and getting it wrong here is invisible until a real Windows
+# box fails to find the window.
+WINDOW_TITLE_PATTERN="wlroots - WL*"
 
 # ---------------------------------------------------------------------------
 # Step 2: WLR_BACKENDS / WLR_RENDERER
@@ -129,9 +138,10 @@ step2_export_wlr_env() {
 # writes plain one-line directives on purpose.
 #
 # Two directives, per the plan:
-#   * `output * mode WxH@RHz` — `*` rather than the literal WAYLAND-1
-#     because the nested backend names its output after the socket it
-#     connected to, and we have exactly one output either way. The
+#   * `output * mode WxH@RHz` — `*` rather than the literal output name
+#     because that name is wlroots' own counter-derived WL-<n> (WL-1
+#     here; see WINDOW_TITLE_PATTERN above), not something we control,
+#     and we have exactly one output either way. The
 #     trailing "Hz" is mandatory, not decoration: sway's mode parser
 #     rejects a bare `@60` outright (strcasecmp("Hz", end) in
 #     sway/commands/output/mode.c). wlroots' nested backend advertises no
@@ -226,14 +236,17 @@ main() {
   query_display_mode
   step3_write_generated_config "${RESULT_MODE}"
 
-  # v1 GAP, disclosed rather than papered over: restore-window.ps1
-  # hardcodes the 'aquamarine - WAYLAND*' title internally and takes no
-  # argument, so on this path it will not match sway's window and the
-  # retry loop will simply run out (the compositor still starts; its WSLg
-  # window may stay minimized). Teaching that script a -TitlePattern
-  # parameter is a Windows-side change this machine cannot even
-  # syntax-check (no pwsh), so it is reported as a carry-forward instead
-  # of being written blind here.
+  # v1 GAP, disclosed rather than papered over:
+  # integration/launcher/restore-window.ps1:82 hardcodes
+  # `$titlePattern = 'aquamarine - WAYLAND*'` and has no param block, so
+  # on this path it will not match sway's window ("wlroots - WL-1") and
+  # the retry loop will simply run out (the compositor still starts; its
+  # WSLg window may stay minimized). Teaching that script a -TitlePattern
+  # parameter is a Windows-side change outside Task 4's scope, so it is
+  # carried forward rather than written here. It IS locally
+  # parse-checkable when someone picks it up: build/tools/pwsh/pwsh
+  # (PowerShell 7.4.18, fetched during v0.1 for exactly this) — it is
+  # simply not on PATH.
   schedule_window_restore "${WINDOW_TITLE_PATTERN}"
 
   step5_exec_compositor

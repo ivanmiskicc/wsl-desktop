@@ -195,12 +195,14 @@ resolve_scale() {
 # borderless fullscreen.
 #
 # The pattern argument names the toplevel each compositor's Wayland
-# backend creates ("aquamarine - WAYLAND-1" for Hyprland, "wlroots -
-# WAYLAND-1" for sway) and is what appears in the dry-run ACTION line.
-# NOTE (v1 gap, see the sway launcher's call site): restore-window.ps1
-# still hardcodes the aquamarine pattern internally and takes no argument,
-# so passing a different one here does not yet change what that script
-# matches.
+# backend creates — "aquamarine - WAYLAND-1" for Hyprland, "wlroots -
+# WL-1" for sway (wlroots numbers its outputs WL-<n>; WAYLAND-<n> is
+# aquamarine's convention) — and is what appears in the dry-run ACTION
+# line.
+# NOTE (v1 gap, see the sway launcher's call site):
+# integration/launcher/restore-window.ps1 still hardcodes the aquamarine
+# pattern internally and takes no argument, so passing a different one
+# here does not yet change what that script matches.
 schedule_window_restore() {
   local title_pattern="$1"
 
