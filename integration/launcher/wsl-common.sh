@@ -199,10 +199,15 @@ resolve_scale() {
 # WL-1" for sway (wlroots numbers its outputs WL-<n>; WAYLAND-<n> is
 # aquamarine's convention) — and is what appears in the dry-run ACTION
 # line.
-# NOTE (v1 gap, see the sway launcher's call site):
-# integration/launcher/restore-window.ps1 still hardcodes the aquamarine
-# pattern internally and takes no argument, so passing a different one
-# here does not yet change what that script matches.
+#
+# It is also passed through to both .ps1 scripts as -TitlePattern, which
+# is what makes it more than documentation. Both default to the
+# aquamarine pattern when the argument is omitted, so the value the
+# Hyprland launcher passes here is byte-identical to what those scripts
+# would have used on their own — but they are separately installed files
+# (docs/install-wsl.md step 5), so a half-upgraded WSLDESK_HOME with an
+# older restore-window.ps1/winmode.ps1 next to a newer wsl-common.sh will
+# have PowerShell reject the unknown parameter. Install them together.
 schedule_window_restore() {
   local title_pattern="$1"
 
@@ -223,9 +228,9 @@ schedule_window_restore() {
   (
     attempt=0
     while [[ "${attempt}" -lt "${WINDOW_RESTORE_MAX_ATTEMPTS}" ]]; do
-      if invoke_powershell_ps1 "${RESTORE_WINDOW_PS1}" >/dev/null 2>&1; then
+      if invoke_powershell_ps1 "${RESTORE_WINDOW_PS1}" -TitlePattern "${title_pattern}" >/dev/null 2>&1; then
         if [[ -f "${WINMODE_PS1}" ]]; then
-          invoke_powershell_ps1 "${WINMODE_PS1}" fullscreen >/dev/null 2>&1 || true
+          invoke_powershell_ps1 "${WINMODE_PS1}" fullscreen -TitlePattern "${title_pattern}" >/dev/null 2>&1 || true
         fi
         exit 0
       fi

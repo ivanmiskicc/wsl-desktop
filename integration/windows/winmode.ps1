@@ -3,16 +3,17 @@
     Sets the WSLg host window to fullscreen, windowed, or minimized.
 
 .DESCRIPTION
-    Part of the wsl-desktop launcher (integration/launcher/hyprland, step
-    8) and, from Task 16 onward, bound directly to Hyprland keybinds for
-    interactive fullscreen/windowed/minimize toggling. Invoked as:
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -File winmode.ps1 <mode>
+    Part of the wsl-desktop launchers (integration/launcher/hyprland and
+    integration/launcher/sway) and bound directly to compositor keybinds
+    for interactive fullscreen/windowed/minimize toggling. Invoked as:
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File winmode.ps1 <mode> [-TitlePattern <pattern>]
     where <mode> is one of: fullscreen, windowed, minimize. NEVER via
     -Command (quoting breaks Add-Type silently with a false pass).
 
-    Finds the window titled like "aquamarine - WAYLAND*" (aquamarine's
-    Wayland backend names its own toplevel after the socket it connected
-    to -- same pattern integration/launcher/restore-window.ps1 uses) and:
+    Finds the window whose title matches -TitlePattern (default
+    "aquamarine - WAYLAND*", the Hyprland adapter's window -- see
+    integration/launcher/restore-window.ps1's .PARAMETER TitlePattern for
+    where both compositors' names come from) and:
 
       fullscreen: strips WS_CAPTION|WS_THICKFRAME from the window style,
                   resizes/repositions it to cover the FULL bounds of the
@@ -70,13 +71,17 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet('fullscreen', 'windowed', 'minimize')]
-    [string]$Mode
+    [string]$Mode,
+
+    # Named-only (no Position), so every existing positional caller --
+    # the `winmode` wrapper, the Hyprland binds it backs -- keeps binding
+    # $Mode exactly as before and gets the default pattern.
+    [string]$TitlePattern = 'aquamarine - WAYLAND*'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$TITLE_PATTERN = 'aquamarine - WAYLAND*'
 $FIND_MAX_ATTEMPTS = 30
 $FIND_RETRY_INTERVAL_SECONDS = 1
 
@@ -155,7 +160,7 @@ function Find-WslgHostWindow {
         $builder = New-Object System.Text.StringBuilder ($length + 1)
         [WslDesktopWinMode]::GetWindowText($hWnd, $builder, $builder.Capacity) | Out-Null
 
-        if ($builder.ToString() -like $TITLE_PATTERN) {
+        if ($builder.ToString() -like $TitlePattern) {
             $script:foundWindow = $hWnd
             return $false
         }
@@ -184,7 +189,7 @@ for ($attempt = 0; $attempt -lt $FIND_MAX_ATTEMPTS; $attempt++) {
 }
 
 if ($hwnd -eq [IntPtr]::Zero) {
-    Write-Error "winmode.ps1: no window matching '$TITLE_PATTERN' found after $FIND_MAX_ATTEMPTS attempts."
+    Write-Error "winmode.ps1: no window matching '$TitlePattern' found after $FIND_MAX_ATTEMPTS attempts."
     exit 1
 }
 

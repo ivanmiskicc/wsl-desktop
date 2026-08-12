@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# winmode — thin wrapper around winmode.ps1 for Hyprland keybinds
-# (integration/config/hyprland-wsl.conf). Hyprland's `exec` dispatcher runs
-# the bound command through /bin/sh -c, so a bind is one plain command
-# line — this script is what keeps those lines a bare `winmode fullscreen`
-# instead of repeating the wslpath -w translation and the
-# `powershell.exe -File` invocation (the same pattern
+# winmode — thin wrapper around winmode.ps1 for compositor keybinds
+# (integration/config/hyprland-wsl.conf, integration/config/sway-wsl.conf).
+# Both compositors run a bound `exec` command through /bin/sh -c, so a bind
+# is one plain command line — this script is what keeps those lines a bare
+# `winmode fullscreen` instead of repeating the wslpath -w translation and
+# the `powershell.exe -File` invocation (the same pattern
 # integration/launcher/hyprland's invoke_powershell_ps1() already uses) at
 # every one of the three bind sites (Task 14 review suggestion).
 #
-# Usage: winmode <fullscreen|windowed|minimize>
+# Usage: winmode <fullscreen|windowed|minimize> [window-title-pattern]
+#
+# The optional second argument is the WSLg host window's title pattern,
+# passed through as winmode.ps1's -TitlePattern. Omit it and winmode.ps1
+# keeps its own default, "aquamarine - WAYLAND*" — which is the Hyprland
+# adapter's window, so every existing one-argument caller (and every
+# Hyprland bind) behaves exactly as it did before this argument existed.
+# The sway adapter's window is titled "wlroots - WL-1" instead (wlroots
+# numbers its wayland-backend outputs WL-<n>), so sway-wsl.conf's binds
+# pass 'wlroots - WL*' here. A quoted argument does survive sway's config
+# `exec` parser intact — verified on the parity rig against sway 1.12, not
+# assumed.
 #
 # Installed next to winmode.ps1 in WSLDESK_HOME (default
 # ~/.local/share/wsl-desktop) — see docs/install-wsl.md. Resolves ITS OWN
@@ -23,15 +34,16 @@ set -euo pipefail
 log() { echo "[winmode] $*" >&2; }
 
 usage() {
-  echo "Usage: $(basename -- "$0") <fullscreen|windowed|minimize>" >&2
+  echo "Usage: $(basename -- "$0") <fullscreen|windowed|minimize> [window-title-pattern]" >&2
   exit 1
 }
 
-[[ $# -eq 1 ]] || usage
+[[ $# -eq 1 || $# -eq 2 ]] || usage
 case "$1" in
   fullscreen | windowed | minimize) ;;
   *) usage ;;
 esac
+[[ $# -eq 1 || -n "$2" ]] || usage
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 WINMODE_PS1="${SCRIPT_DIR}/winmode.ps1"
@@ -51,6 +63,13 @@ fi
 win_path="${WINMODE_PS1}"
 if command -v wslpath >/dev/null 2>&1; then
   win_path="$(wslpath -w -- "${WINMODE_PS1}")"
+fi
+
+# One argument in, one argument out: the no-pattern call is byte-identical
+# to what this wrapper has always run, so nothing on the Hyprland path
+# changes shape.
+if [[ $# -eq 2 ]]; then
+  exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${win_path}" "$1" -TitlePattern "$2"
 fi
 
 exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${win_path}" "$1"

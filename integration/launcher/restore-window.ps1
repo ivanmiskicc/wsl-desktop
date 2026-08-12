@@ -6,14 +6,34 @@
     as "try again shortly").
 
 .DESCRIPTION
-    Part of the wsl-desktop launcher (integration/launcher/hyprland,
-    step 8). Invoked as:
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -File restore-window.ps1
+    Part of the wsl-desktop launchers (integration/launcher/hyprland and
+    integration/launcher/sway, via wsl-common.sh's
+    schedule_window_restore). Invoked as:
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File restore-window.ps1 [-TitlePattern <pattern>]
     NEVER via -Command.
 
     WSLg maps its host window MINIMIZED. This script finds the window
-    titled like "aquamarine - WAYLAND*" (aquamarine's Wayland backend
-    names its own toplevel after the socket it connected to) and:
+    whose title matches -TitlePattern and:
+
+.PARAMETER TitlePattern
+    Wildcard pattern (PowerShell -like) matched against window titles.
+    Defaults to 'aquamarine - WAYLAND*', which is the Hyprland adapter's
+    window: aquamarine names each output "WAYLAND-<n>" off a per-backend
+    counter (aquamarine's Wayland.cpp, `name = std::format("WAYLAND-{}",
+    ++lastOutputID)`), and its Wayland backend titles the toplevel
+    "<backend> - <output name>".
+
+    The sway/wlroots adapter passes 'wlroots - WL*' instead: wlroots names
+    its wayland-backend outputs "WL-<n>" off its own counter
+    (backend/wayland/output.c, `snprintf(name, ..., "WL-%zu",
+    ++last_output_num)`), so its first output is WL-1 and the WSLg window
+    is titled "wlroots - WL-1" — observed on the parity rig, not just read
+    off the source (.superpowers/.../task3-evidence/sway-wire.log:52).
+
+    A pattern that matches nothing is invisible: this script just exits 1
+    every time and the launcher's retry loop runs out silently. That is
+    why the default is the Hyprland one (the caller that has always relied
+    on it keeps working unchanged) and the sway path passes its own.
       1. ShowWindowAsync(..., SW_RESTORE) — restore from minimized.
       2. SetWindowPos(..., SWP_NOSIZE) — move it to (0,0), size untouched.
       3. SetForegroundWindow(...) — bring it to the front.
@@ -38,6 +58,10 @@
     dev environment) — see get-display-mode.ps1's .NOTES for how, and
     docs/verification.md §6 for what that leaves for the golden device.
 #>
+
+param(
+    [string]$TitlePattern = 'aquamarine - WAYLAND*'
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -79,7 +103,6 @@ $SWP_NOSIZE = 0x0001
 $SWP_NOZORDER = 0x0004
 $HWND_TOP = [IntPtr]::Zero
 
-$titlePattern = 'aquamarine - WAYLAND*'
 $script:foundWindow = [IntPtr]::Zero
 
 $enumCallback = {
@@ -97,7 +120,7 @@ $enumCallback = {
     $builder = New-Object System.Text.StringBuilder ($length + 1)
     [WslDesktopWindow]::GetWindowText($hWnd, $builder, $builder.Capacity) | Out-Null
 
-    if ($builder.ToString() -like $titlePattern) {
+    if ($builder.ToString() -like $TitlePattern) {
         $script:foundWindow = $hWnd
         return $false
     }
