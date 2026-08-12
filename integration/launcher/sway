@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# sway — the wsl-desktop launcher for the wlroots family. Installed by
+# users to ~/.local/bin, alongside wsl-common.sh (which this sources).
+#
+# v1 is a PURE INTEGRATION adapter: stock, unpatched sway on WSLg,
+# CPU-rendered. wlroots' nested Wayland backend already presents through
+# wl_shm with the pixman renderer against a host that offers no dmabuf, so
+# the whole GPU story is env selection — no patches (Task 3 proved this
+# empirically on the parity rig: unpatched sway 1.12 survived presenting
+# via wl_shm). GPU (the wlroots patch series) is v2.
+#
+# Implements, in order, exactly the 5 steps Task 4 of
+# docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md specifies:
+#   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
+#   2. export WLR_BACKENDS=wayland, WLR_RENDERER=pixman
+#   3. query the Windows PRIMARY display's real mode
+#      (get-display-mode.ps1) and write ~/.config/sway/wsl-generated.conf
+#   4. schedule a background retry loop that un-minimizes and positions
+#      the WSLg host window, then hands off to winmode.ps1 for
+#      borderless-fullscreen
+#   5. exec sway from PATH (our build/prefix or a distro package — both
+#      work; nothing here depends on which)
+#
+# Deliberately ABSENT, and why (the Hyprland launcher does both):
+#   * no vgem/modprobe or /dev/dri group work — pixman is a CPU renderer
+#     and wlroots' wayland backend needs no DRM node at all, so there is
+#     nothing to load or join a group for.
+#   * no /tmp/.X11-unix converging — v1 ships `xwayland disable` (see
+#     integration/config/sway-wsl.conf), because wlroots spawns Xwayland
+#     without `-shm`, which reproduces the glamor-death class on real
+#     WSLg. That's a v2 fix. An X11-needing user wants the Hyprland
+#     adapter today.
+# Neither exclusion is a stub: the functions stayed in the Hyprland
+# launcher rather than moving into wsl-common.sh, exactly because only it
+# calls them.
+#
+# NO AQ_* and NO HYPRLAND_* variables are set on this path. Those belong
+# to aquamarine and the Hyprland patch series; leaking one here would be a
+# spec violation, and tests/launcher-sway-dryrun.sh asserts their absence
+# as well as the presence of the two WLR_ variables.
+#
+# Dry-run contract (WSLDESK_DRY_RUN=1): identical to the Hyprland
+# launcher's, and for the same reason (tests/launcher-sway-dryrun.sh
+# parses it). Every env var this script would export is printed to stdout
+# as `EXPORT name=value`; every side effect (file writes, PowerShell
+# calls, backgrounding, the final exec) is printed as `ACTION
+# <description>` instead of being performed; the script then exits 0
+# having done nothing side-effectful. The one exception is step 1: a
+# missing WAYLAND_DISPLAY is an environment precondition failure, not a
+# side effect, and is refused identically in dry-run and real runs.
+#
+# Env var overrides:
+#   WSLDESK_MODE=WxH@Hz     skip the Windows display-mode query, use this
+#   WSLDESK_DRY_RUN=1       dry-run contract, see above
+#   WSLDESK_HOME=<dir>      where the .ps1 companion scripts live (default
+#                           ${XDG_DATA_HOME:-~/.local/share}/wsl-desktop)
+# WSLDESK_SCALE is shared vocabulary but has no effect here in v1: the
+# generated config below carries no scale directive (the Hyprland
+# launcher's monitor line does), so this launcher never reads or validates
+# it. Set `output * scale <n>` in your own sway config if you want one.
+#
+# Windows interop (get-display-mode.ps1, restore-window.ps1, winmode.ps1)
+# goes through wsl-common.sh's invoke_powershell_ps1: always `powershell.exe
+# -NoProfile -ExecutionPolicy Bypass -File <wslpath -w'd path>`, NEVER
+# `-Command`, and always behind a `command -v powershell.exe` guard.
+
+# ---------------------------------------------------------------------------
+# Shared plumbing
+# ---------------------------------------------------------------------------
+
+WSLDESK_LOG_TAG="sway" # log()/err() prefix, read by wsl-common.sh
+
+WSLDESK_LAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+if [[ ! -r "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh" ]]; then
+  echo "[sway] ERROR: wsl-common.sh is not next to this launcher (looked in '${WSLDESK_LAUNCHER_DIR}')." >&2
+  echo "[sway] ERROR: the two files install together — see docs/install-wsl-sway.md." >&2
+  exit 1
+fi
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=wsl-common.sh
+source "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+GENERATED_CONF="${HOME}/.config/sway/wsl-generated.conf"
+
+# The keymap the Windows-side Super-key router depends on (it sends FK24,
+# which this maps back to Super_L/Mod4). Same convention the Hyprland
+# adapter uses: the user copies integration/keymap/wsl-keymap.xkb next to
+# their compositor's config (docs/install-wsl.md step 8 does exactly this
+# for ~/.config/hypr/), and the config points at that copy — no new
+# lookup mechanism, no repo path baked into a generated file.
+KEYMAP_FILE="${HOME}/.config/sway/wsl-keymap.xkb"
+
+# wlroots' wayland backend titles its toplevel "wlroots - <output name>"
+# when the compositor doesn't override it, and sway doesn't
+# (build/src/wlroots/backend/wayland/output.c update_title(), reached with
+# title == NULL from the output's creation path). Hyprland's aquamarine
+# uses "aquamarine - WAYLAND-1" instead, which is why this is per-launcher
+# rather than a wsl-common.sh constant.
+WINDOW_TITLE_PATTERN="wlroots - WAYLAND*"
+
+# ---------------------------------------------------------------------------
+# Step 2: WLR_BACKENDS / WLR_RENDERER
+# ---------------------------------------------------------------------------
+
+# These two, and only these two. `wayland` picks wlroots' nested backend
+# (a client of WSLg's compositor); `pixman` picks the CPU renderer, which
+# submits wl_shm buffers — the one path WSLg's dmabuf-less host actually
+# accepts.
+step2_export_wlr_env() {
+  set_env WLR_BACKENDS wayland
+  set_env WLR_RENDERER pixman
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: host mode query -> ~/.config/sway/wsl-generated.conf
+# ---------------------------------------------------------------------------
+
+# docs/traps.md #3 (hyprlang silently ignores a one-line `block{key=val}`,
+# so every generated Hyprland block must be multi-line) has no analogue
+# here: sway's config language is flat, whitespace-separated directives
+# with no block form for `output`/`input` at all — `output * mode ...` IS
+# the whole statement. There is no shape to get subtly wrong, so this
+# writes plain one-line directives on purpose.
+#
+# Two directives, per the plan:
+#   * `output * mode WxH@RHz` — `*` rather than the literal WAYLAND-1
+#     because the nested backend names its output after the socket it
+#     connected to, and we have exactly one output either way. The
+#     trailing "Hz" is mandatory, not decoration: sway's mode parser
+#     rejects a bare `@60` outright (strcasecmp("Hz", end) in
+#     sway/commands/output/mode.c). wlroots' nested backend advertises no
+#     mode list, so sway turns this into a custom mode — i.e. it resizes
+#     the nested toplevel to exactly WxH (sway/config/output.c set_mode(),
+#     the wl_list_empty(&output->modes) branch) — which is what makes the
+#     WSLg window match the real display instead of a default guess.
+#   * `input * xkb_file <path>` — the router contract, and the one line
+#     here that is CONDITIONAL. Naming an xkb_file sway cannot read is
+#     not a degraded keymap, it is a dead compositor: the failed compile
+#     becomes a CMD_FAILURE (sway/commands/input.c:91), that fails the
+#     whole config load, and sway terminates on a failed load
+#     (sway/main.c:359-361) — verified here, not inferred, with
+#     `sway --validate` against this launcher's own output (exit 1
+#     missing, exit 0 once the keymap is in place; transcript in
+#     task4-evidence/sway-realrun-and-validate.txt). So when the keymap
+#     is not installed yet, the directive is written COMMENTED OUT with
+#     the copy command that fixes it: the user loses the Super key, not
+#     their desktop.
+#
+# What this file deliberately does NOT contain: `swaybg_command -`. Sway
+# spawns swaybg for its stock default background, and the shipped
+# experience is the compositor's own default rice plus our WSL wiring —
+# taking the wallpaper away is not our call to make in a generated file
+# the user never asked for. (The parity rig suppresses it, in its own
+# scratch config, because an untracked child process breaks pid-anchored
+# process management there. Different file, different reason.)
+step3_write_generated_config() {
+  local mode="$1"
+  local keymap_block have_keymap=0
+
+  if [[ -r "${KEYMAP_FILE}" ]]; then
+    have_keymap=1
+    keymap_block="input * xkb_file ${KEYMAP_FILE}"
+    log "keymap: ${KEYMAP_FILE} is installed — wiring it in (input * xkb_file)"
+  else
+    keymap_block=$'# The keymap below is NOT installed, so this directive is commented out:\n'
+    keymap_block+=$'# sway refuses to start on a config naming an xkb_file it cannot read.\n'
+    keymap_block+=$'# Install it and restart to get the Super key working:\n'
+    keymap_block+="#   cp integration/keymap/wsl-keymap.xkb ${KEYMAP_FILE}"$'\n'
+    keymap_block+="# input * xkb_file ${KEYMAP_FILE}"
+    err "keymap: ${KEYMAP_FILE} is not installed — Super (the FK24 the Windows-side router sends) will not work."
+    err "Fix: cp integration/keymap/wsl-keymap.xkb ${KEYMAP_FILE} — then restart sway."
+    err "Leaving the xkb_file directive commented out on purpose: sway refuses to start on a config that names an unreadable xkb_file."
+  fi
+
+  if is_dry_run; then
+    if [[ "${have_keymap}" -eq 1 ]]; then
+      announce_action "write ${GENERATED_CONF} (output * mode ${mode}Hz; input * xkb_file ${KEYMAP_FILE})"
+    else
+      announce_action "write ${GENERATED_CONF} (output * mode ${mode}Hz; xkb_file directive commented out — ${KEYMAP_FILE} is not installed)"
+    fi
+    return 0
+  fi
+
+  mkdir -p -- "$(dirname -- "${GENERATED_CONF}")"
+  cat >"${GENERATED_CONF}" <<EOF
+# Generated by the wsl-desktop launcher on every start — DO NOT EDIT.
+# include this file from your own sway config:
+#   include ~/.config/sway/wsl-generated.conf
+
+output * mode ${mode}Hz
+
+${keymap_block}
+EOF
+  log "wrote ${GENERATED_CONF}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 5: exec the compositor
+# ---------------------------------------------------------------------------
+
+# From PATH, with no arguments: sway finds its own config
+# (~/.config/sway/config), and whether the binary came from this repo's
+# build/prefix or the distro's package is the user's PATH decision, not
+# ours.
+step5_exec_compositor() {
+  if is_dry_run; then
+    announce_action "exec sway"
+    exit 0
+  fi
+
+  exec sway
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  require_wslg
+  step2_export_wlr_env
+
+  query_display_mode
+  step3_write_generated_config "${RESULT_MODE}"
+
+  # v1 GAP, disclosed rather than papered over: restore-window.ps1
+  # hardcodes the 'aquamarine - WAYLAND*' title internally and takes no
+  # argument, so on this path it will not match sway's window and the
+  # retry loop will simply run out (the compositor still starts; its WSLg
+  # window may stay minimized). Teaching that script a -TitlePattern
+  # parameter is a Windows-side change this machine cannot even
+  # syntax-check (no pwsh), so it is reported as a carry-forward instead
+  # of being written blind here.
+  schedule_window_restore "${WINDOW_TITLE_PATTERN}"
+
+  step5_exec_compositor
+}
+
+main "$@"
