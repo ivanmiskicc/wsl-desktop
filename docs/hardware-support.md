@@ -104,13 +104,21 @@ it under `/lib/modules/$(uname -r)/extra/`, and persisting it via
    (updated 2026-05-05) names no Intel GPU at all; Intel's own Tiber cloud is
    Linux-only. What *is* rentable is bare metal: a Hetzner **EX44-class**
    dedicated server (UHD 770) with **Windows 11 client** self-installed from the
-   rescue system — a verified route as of 2026-08-12, EUR 44/month plus setup,
-   with a residual licensing question and a hard operational rule (run WSL
-   inside an interactive RDP session; a logoff kills it). See the addendum to
+   rescue system — a verified route as of 2026-08-12, **billed hourly at EUR
+   0.0945/h with a EUR 0.00 setup fee** (capped at EUR 59/month), so an
+   order-test-delete weekend is a single-digit-euro experiment rather than a
+   subscription. There is still a residual licensing question and a hard
+   operational rule (run WSL inside an interactive RDP session; a logoff kills
+   it). See the addenda to
    `docs/research/research-intel-testing.md`. It covers the **Xe-LP /
-   modern-driver tier only**; the Arc iGPU tier
-   ([WSL#12634](https://github.com/microsoft/WSL/issues/12634)) stays owned-
-   hardware and community territory.
+   modern-driver tier only**. The Arc iGPU tier
+   ([WSL#12634](https://github.com/microsoft/WSL/issues/12634)) was written off
+   as unrentable anywhere, and that is now **an open question rather than a
+   closed one**: Hetzner's **EX63** is a Core Ultra 7 265 (Arrow Lake), which is
+   exactly that tier, on the same hourly billing. Whether its iGPU is exposed
+   the way EX44's demonstrably is has not been established — no first-hand
+   Linux `/dev/dri` report for an EX63 was found — so it is the *second*
+   experiment, after an EX44 run proves the method.
 4. **Cheap dedicated hardware** — for a vendor with no cloud path, the smallest
    part that reproduces the failure beats renting nothing. A discrete Arc A310
    (~€100, low-profile ASRock/Sparkle) alongside an NVIDIA card is

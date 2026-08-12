@@ -375,6 +375,14 @@ on the critical path in §A.4 either way, so a locked BIOS costs nothing.
 **EX44** — i5-13500, UHD 770, 64 GB, 2× 512 GB NVMe — **EUR 44/month plus EUR 39
 setup**, FSN1 or HEL1, **ordered new**.
 
+> **[Correction 2026-08-12 late — these two figures are superseded.]** Both the
+> monthly rate and the setup fee below are wrong as of the same evening they
+> were written: Hetzner dedicated root servers bill **hourly with no setup
+> fee**. The corrected numbers, and what they do to this section's cost
+> arithmetic and to §A.5's ranking, are in **Addendum 3** at the end of this
+> document. The text here is left as written per this project's convention that
+> a research document records what was researched.
+
 1. Boot the rescue system.
 2. Run QEMU with the OVMF bios flag (§A.3), the Windows 11 ISO attached, and
    `-vnc :1` reached over an SSH tunnel.
@@ -425,3 +433,96 @@ the only affordable option aimed at the tier the matrix calls broken. The EX44
 moves from "last, with the most unknowns" to a **verified second instrument that
 answers a different question** — modern-branch Xe-LP and headless behaviour —
 for a recurring fee and an unsettled license.
+
+> **[Superseded in part — see Addendum 3.]** "For a recurring fee" is no longer
+> the right frame: the billing is hourly and prorated, so the instrument costs
+> single-digit euros to use and nothing to stop using. The unsettled license is
+> unchanged.
+
+---
+
+## Addendum 3, 2026-08-12 late: the price was wrong, and the Arc tier may be rentable after all
+
+Two corrections to Addendum 2, both **author-verified live on hetzner.com's
+Server Finder the same evening** (screenshot taken). Neither changes any
+technical finding above — the iGPU exposure, the Session 0 rule, the NIC
+problem and the coverage honesty in §A.5 all stand exactly as written. What
+changes is the *cost model*, and one conclusion that rested on it.
+
+### A3.1 Hourly billing, no setup fee — §A.4's arithmetic is superseded
+
+Hetzner dedicated root servers now bill **hourly, prorated, with a zero setup
+fee**. For the box §A.4 recommends:
+
+| | Addendum 2 said | Actually, 2026-08-12 |
+|---|---|---|
+| EX44 recurring | EUR 44/month | **EUR 0.0945/h**, capped at **EUR 59/month** |
+| EX44 setup | EUR 39, one-off | **EUR 0.00** |
+| First month | "around EUR 83" | the hours you actually use |
+
+Stock caveat, because it is the one thing that can make this plan not work on
+the day: the variant on offer is listed as **EX44-1-LTD** and marked
+**"Limited"** — availability is not guaranteed, so check before planning around
+it rather than after.
+
+**What that does to the plan.** §A.4's install procedure is unchanged and is
+still the critical path; what collapses is the commitment. An
+order → install → test → delete cycle over a weekend is **roughly EUR 5
+excluding VAT**, which makes it the cheapest option this whole document has
+found — cheaper than the A310 it was ranked behind, and cheap enough that the
+one genuinely open risk (the headless `/dev/dxg` question flagged as inference
+rather than evidence in §A.2) becomes a ~EUR 2 order-check-delete experiment
+instead of something to keep researching. A negative result is publishable as
+the first datapoint either way.
+
+Two consequences worth stating because they close open threads elsewhere in
+this document: the **Server Auction detour of §2.3 is dead** — there is no
+longer a setup fee to amortise, and ordering new pins the board, which the
+auction cannot — and the **servers.com SBM comparison is moot**, so the "does
+that Dell expose an iGPU" question never needs answering.
+
+Plan of record: **EX44 hourly, order → test → delete.**
+
+### A3.2 EX63 — an Arc-tier box, which §A.5 assumed did not exist
+
+§A.5's central limitation is that **no rented Hetzner box reaches the Xe2/Arc
+iGPU tier** that [WSL#12634](https://github.com/microsoft/WSL/issues/12634)
+documents. That is now wrong as a blanket statement, and the correction is
+worth more than the price one: Hetzner's **EX63 is a Core Ultra 7 265 —
+Arrow Lake, with an Arc-class Xe-LPG iGPU**, which is precisely the bug tier.
+
+Indicative pricing, and read the units carefully because they are **not on the
+same basis as A3.1's**: approximately **EUR 92.50 setup** plus **EUR 0.2985/h
+including VAT**. That is a setup fee where the EX44 has none, and a
+VAT-inclusive hourly rate where the EX44's EUR 0.0945/h is quoted excluding it,
+so do not compare the two numbers directly.
+
+**This is the second experiment, not the first**, for one reason: the load-
+bearing fact behind the EX44 plan — that the iGPU is exposed to the operating
+system rather than blacklisted only in Hetzner's Linux image (§A.1) — rests on
+a first-hand `/dev/dri` report from an EX44 owner. **No equivalent report for an
+EX63 was found.** If EX63 exposes its iGPU the way EX44 demonstrably does, then
+the tier this project's hardware matrix records as known-broken becomes
+reproducible on demand for the first time. If it does not, the EX44 run has
+already cost almost nothing and taught the method.
+
+Sequence: **EX44 first** (proves the install path, the headless/RDP question
+and Xe-LP), then **EX63** (attempts the Arc tier). §A.5's honesty about what a
+green EX44 run does *not* prove is unaffected — it still only speaks for Gen12
+Xe-LP.
+
+### A3.3 Two environment knobs to record, not preconditions
+
+From the same round, and filed here so they are not rediscovered on the box:
+
+- The RDP group policy **"Use hardware graphics adapters for all Remote Desktop
+  Services sessions"** affects how the *host's own RDP session* renders. It is
+  **independent of `/dev/dxg`**, which reaches the GPU through GPU-PV, so it
+  cannot change the go/no-go answer. Record its state with the run; do not
+  treat setting it as a prerequisite.
+- Likewise the Jellyfin-derived advice in §A.2 about disabling things: an
+  environment variable to note in the writeup, not a step in the procedure.
+- The **ASPEED-BMC-only** claim that appears in discussions of Hetzner boxes
+  **does not apply to EX44**: it is a consumer board with an external bookable
+  KVM, and the first-hand Linux `/dev/dri` proof in §A.1 is from that exact
+  product line.
