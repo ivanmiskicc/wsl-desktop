@@ -19,10 +19,27 @@ set -uo pipefail
 # install-shape check that the launcher fails loudly when wsl-common.sh
 # isn't next to it.
 #
+# Sections 6 and 7 are NOT dry runs, despite this script's name. They stay
+# here rather than in a sibling file because they share every piece of the
+# isolation machinery above and assert on the same launcher's same step 3,
+# and a second script would have had to copy all of it to say less:
+#
+#   6. one REAL launcher run per keymap branch, into a scratch HOME with a
+#      stub `sway` first on a scratch PATH, asserting the ~/.config/sway/
+#      wsl-generated.conf that actually lands on disk. Everything above
+#      asserts the dry run's ACTION line, which is a SEPARATE string in
+#      the launcher from the heredoc that writes the file — the two could
+#      drift and nothing would notice. This reads the file.
+#   7. the step 5 self-exec guard: installed as `sway` on PATH, the
+#      launcher must refuse rather than exec itself (measured at 833
+#      recursive passes in 5s before the guard existed).
+#
 # Every invocation runs the launcher under `env -i` with a minimal, fixed
 # PATH and a fresh scratch HOME (never the real one) — this is what makes
 # the mocked environments actually isolated rather than merely assumed to
-# be, and it is itself part of what this script verifies.
+# be, and it is itself part of what this script verifies. The real runs in
+# sections 6-7 are held to the same rule, plus one more: they never exec
+# anything but a stub of our own making.
 #
 # Why no d3d12/GPU cases (the hyprland suite's env3): there is no GPU
 # branch to exercise. v1 is pixman-only by design, which is exactly why
@@ -462,6 +479,287 @@ test_missing_wsl_common() {
 }
 
 # ---------------------------------------------------------------------------
+# 6. REAL runs: assert the generated config FILE, not the ACTION line
+#
+# Everything above this point reads the dry-run announcement. That
+# announcement is built by its own `announce_action` call in
+# step3_write_generated_config, several lines away from the heredoc that
+# writes the real file — same function, two independent strings. A change
+# to one and not the other is invisible to every assertion above, and the
+# thing that would break is the file, not the announcement. So: run the
+# launcher for real, let it write, and grep what landed on disk.
+#
+# Made safe by a stub `sway` first on PATH: the launcher's last act is
+# `exec sway`, and the stub is what it lands on — no compositor starts,
+# nothing needs a display. The stub also reports the environment it was
+# exec'd into, which is the only place this suite sees WLR_BACKENDS/
+# WLR_RENDERER actually EXPORTED rather than announced.
+# ---------------------------------------------------------------------------
+
+STUB_BIN="${SCRATCH_BASE}/stub-bin"
+STUB_MARKER="STUB-SWAY-EXECD"
+
+make_sway_stub() {
+  mkdir -p -- "${STUB_BIN}"
+  cat >"${STUB_BIN}/sway" <<EOF
+#!/usr/bin/env bash
+# Stand-in for the real compositor, exec'd by the launcher's step 5.
+echo "${STUB_MARKER} argv0=\$0 argc=\$#"
+echo "${STUB_MARKER}-ENV WLR_BACKENDS=\${WLR_BACKENDS:-<unset>} WLR_RENDERER=\${WLR_RENDERER:-<unset>}"
+exit 0
+EOF
+  chmod +x -- "${STUB_BIN}/sway"
+}
+
+# run_launcher_real <label> [VAR=VAL ...] — same isolation as
+# run_launcher, minus WSLDESK_DRY_RUN and plus the stub ahead of the
+# system PATH. WSLDESK_MODE is supplied by the caller so no PowerShell
+# query is ever attempted.
+run_launcher_real() {
+  local label="$1"
+  shift
+  LAST_HOME="${SCRATCH_BASE}/${label}"
+  mkdir -p -- "${LAST_HOME}"
+  local out_file="${SCRATCH_BASE}/${label}.stdout"
+  local err_file="${SCRATCH_BASE}/${label}.stderr"
+
+  env -i \
+    PATH="${STUB_BIN}:/usr/bin:/bin" \
+    HOME="${LAST_HOME}" \
+    USER="${USER:-tester}" \
+    WAYLAND_DISPLAY=wayland-0 \
+    "$@" \
+    "${LAUNCHER}" >"${out_file}" 2>"${err_file}"
+  LAST_EXIT=$?
+
+  LAST_STDOUT="$(cat -- "${out_file}")"
+  LAST_STDERR="$(cat -- "${err_file}")"
+}
+
+# assert_generated_file_mode_line <label> <conf> <geometry> <refresh> —
+# the geometry-only rule (docs/traps.md #15) checked against the written
+# file. A refresh rate here is the alive-but-blank failure: sway parses
+# it, wlroots' wayland backend rejects the custom mode, sway disables its
+# only output and still reports success.
+assert_generated_file_mode_line() {
+  local label="$1" conf="$2" geometry="$3" refresh="$4"
+
+  if grep -qxF "output * mode ${geometry}" -- "${conf}"; then
+    record PASS "${label}: written config has 'output * mode ${geometry}'" "exact line found in ${conf}"
+  else
+    record FAIL "${label}: written config has 'output * mode ${geometry}'" "file was: $(cat -- "${conf}")"
+  fi
+
+  local offending
+  offending="$(grep -nE '^[[:space:]]*output \* mode [0-9]+x[0-9]+@' -- "${conf}" || true)"
+  if [[ -z "${offending}" ]]; then
+    record PASS "${label}: no refresh rate on any written mode directive" "no '^output * mode WxH@' line in ${conf}"
+  else
+    record FAIL "${label}: no refresh rate on any written mode directive" "found: ${offending}"
+  fi
+
+  # The queried rate is not silently dropped — it is preserved as prose so
+  # the next reader knows the omission was a decision. Asserted because a
+  # future edit could "simplify" the comment away and take the only
+  # explanation of the trap with it.
+  if grep -qF "${refresh}Hz" -- "${conf}"; then
+    record PASS "${label}: host refresh ${refresh}Hz recorded in a comment" "present in ${conf}"
+  else
+    record FAIL "${label}: host refresh ${refresh}Hz recorded in a comment" "file was: $(cat -- "${conf}")"
+  fi
+}
+
+# assert_stub_reached <label> — the stub ran, so step 5 handed over: the
+# self-exec guard did NOT fire on a legitimately-resolved sway. This is
+# the positive control for section 7 (the guard compares realpaths, and
+# the stub's is nothing like the launcher's).
+assert_stub_reached() {
+  local label="$1"
+
+  if grep -qF "${STUB_MARKER} argv0=" <<<"${LAST_STDOUT}"; then
+    record PASS "${label}: exec reached the stub sway" "marker on stdout"
+  else
+    record FAIL "${label}: exec reached the stub sway" "stdout=${LAST_STDOUT} stderr=${LAST_STDERR}"
+  fi
+
+  if grep -qF "refusing to exec" <<<"${LAST_STDERR}"; then
+    record FAIL "${label}: self-exec guard stays out of the way of a real sway" "guard fired against the stub: ${LAST_STDERR}"
+  else
+    record PASS "${label}: self-exec guard stays out of the way of a real sway" "no refusal; stub's realpath differs from the launcher's"
+  fi
+
+  if grep -qF "${STUB_MARKER}-ENV WLR_BACKENDS=wayland WLR_RENDERER=pixman" <<<"${LAST_STDOUT}"; then
+    record PASS "${label}: the two WLR_ vars are really exported into the compositor" "stub saw WLR_BACKENDS=wayland WLR_RENDERER=pixman"
+  else
+    record FAIL "${label}: the two WLR_ vars are really exported into the compositor" "stub reported: $(grep -F "${STUB_MARKER}-ENV" <<<"${LAST_STDOUT}" || echo '<no env line>')"
+  fi
+}
+
+test_real_run_keymap_absent() {
+  local label="real-keymap-absent"
+  make_sway_stub
+  run_launcher_real "${label}" WSLDESK_MODE=2560x1440@144
+
+  local conf="${SCRATCH_BASE}/${label}/.config/sway/wsl-generated.conf"
+
+  if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    record PASS "${label}: exits 0" "exit=${LAST_EXIT}"
+  else
+    record FAIL "${label}: exits 0" "exit=${LAST_EXIT} stderr=${LAST_STDERR}"
+  fi
+
+  if [[ -f "${conf}" ]]; then
+    record PASS "${label}: the generated config was actually written" "${conf} exists"
+  else
+    record FAIL "${label}: the generated config was actually written" "${conf} is missing"
+    return
+  fi
+
+  assert_generated_file_mode_line "${label}" "${conf}" "2560x1440" "144"
+
+  # Keymap absent: the directive must be present but COMMENTED. An
+  # uncommented xkb_file naming a file sway cannot read is not a degraded
+  # keymap, it is a compositor that refuses to start
+  # (sway/commands/input.c:91 -> sway/main.c:359-361).
+  if grep -qE '^# input \* xkb_file .*/wsl-keymap\.xkb$' -- "${conf}"; then
+    record PASS "${label}: xkb_file directive written commented out" "'# input * xkb_file ...' present"
+  else
+    record FAIL "${label}: xkb_file directive written commented out" "file was: $(cat -- "${conf}")"
+  fi
+
+  if grep -qE '^[[:space:]]*input \* xkb_file' -- "${conf}"; then
+    record FAIL "${label}: no LIVE xkb_file directive without the keymap" "found an uncommented directive: $(grep -nE '^[[:space:]]*input \* xkb_file' -- "${conf}")"
+  else
+    record PASS "${label}: no LIVE xkb_file directive without the keymap" "every xkb_file line is commented"
+  fi
+
+  assert_stub_reached "${label}"
+}
+
+test_real_run_keymap_present() {
+  local label="real-keymap-present"
+  local home="${SCRATCH_BASE}/${label}"
+  make_sway_stub
+  mkdir -p -- "${home}/.config/sway"
+  cp -- "${KEYMAP_SRC}" "${home}/.config/sway/wsl-keymap.xkb"
+
+  run_launcher_real "${label}" WSLDESK_MODE=1600x900@60
+
+  local conf="${home}/.config/sway/wsl-generated.conf"
+
+  if [[ -f "${conf}" ]]; then
+    record PASS "${label}: the generated config was actually written" "${conf} exists"
+  else
+    record FAIL "${label}: the generated config was actually written" "${conf} is missing"
+    return
+  fi
+
+  assert_generated_file_mode_line "${label}" "${conf}" "1600x900" "60"
+
+  if grep -qxF "input * xkb_file ${home}/.config/sway/wsl-keymap.xkb" -- "${conf}"; then
+    record PASS "${label}: xkb_file directive written LIVE with the real path" "exact line found"
+  else
+    record FAIL "${label}: xkb_file directive written LIVE with the real path" "file was: $(cat -- "${conf}")"
+  fi
+
+  assert_stub_reached "${label}"
+}
+
+# ---------------------------------------------------------------------------
+# 7. The step 5 self-exec guard
+#
+# Installed as `sway` on PATH, `exec sway` finds the launcher itself and
+# runs it again, forever — 833 passes in 5 seconds when this was measured
+# (task6-evidence/install-name-recursion-probe.txt), presenting as a hang
+# with nothing naming the cause. Both invocations below are wrapped in
+# `timeout` so a regression here fails this suite instead of eating the
+# machine, and the refusal is counted, not just matched: exactly one
+# occurrence is the proof that it refused instead of recursing.
+# ---------------------------------------------------------------------------
+
+install_launcher_as_sway() {
+  local bindir="$1"
+  mkdir -p -- "${bindir}"
+  cp -- "${LAUNCHER}" "${bindir}/sway"
+  cp -- "${COMMON_SH}" "${bindir}/wsl-common.sh"
+  chmod +x -- "${bindir}/sway"
+}
+
+test_self_exec_guard() {
+  local bindir="${SCRATCH_BASE}/selfexec-bin"
+  local home="${SCRATCH_BASE}/selfexec-home"
+  mkdir -p -- "${home}"
+  install_launcher_as_sway "${bindir}"
+
+  local out rc
+  out="$(timeout 20 env -i PATH="${bindir}:/usr/bin:/bin" HOME="${home}" \
+    USER="${USER:-tester}" WAYLAND_DISPLAY=wayland-0 WSLDESK_MODE=1920x1080@60 \
+    "${bindir}/sway" 2>&1)"
+  rc=$?
+
+  if [[ "${rc}" -eq 124 ]]; then
+    record FAIL "self-exec: refuses instead of recursing" "TIMED OUT — the launcher is exec'ing itself (this is the 833-passes bug)"
+    return
+  fi
+
+  if [[ "${rc}" -ne 0 ]]; then
+    record PASS "self-exec: refuses with a nonzero exit" "exit=${rc}"
+  else
+    record FAIL "self-exec: refuses with a nonzero exit" "expected nonzero, got 0 — output=${out}"
+  fi
+
+  local refusals
+  refusals="$(grep -cF "refusing to exec" <<<"${out}" || true)"
+  if [[ "${refusals}" -eq 1 ]]; then
+    record PASS "self-exec: refused exactly once (no recursion)" "1 refusal in the whole transcript"
+  else
+    record FAIL "self-exec: refused exactly once (no recursion)" "counted ${refusals} refusals — output=${out}"
+  fi
+
+  # The message has to name the way out, or it is just a different hang.
+  if grep -qF "sway-wsl" <<<"${out}" && grep -qF "docs/install-wsl-sway.md" <<<"${out}"; then
+    record PASS "self-exec: the refusal names the fix" "message points at the sway-wsl name and its install doc"
+  else
+    record FAIL "self-exec: the refusal names the fix" "output=${out}"
+  fi
+
+  # Nothing was written and nothing was left running: the guard sits after
+  # step 3, so the config file IS expected — what must not exist is a
+  # second generation of this process. Proven by the single-refusal count
+  # above; here we just confirm it got far enough to be the real path.
+  if [[ -f "${home}/.config/sway/wsl-generated.conf" ]]; then
+    record PASS "self-exec: refusal happens at step 5, after the config write" "wsl-generated.conf present, so the guard is the only thing that stopped it"
+  else
+    record FAIL "self-exec: refusal happens at step 5, after the config write" "no config written — it failed earlier than the guard"
+  fi
+}
+
+test_self_exec_guard_dry_run() {
+  local bindir="${SCRATCH_BASE}/selfexec-dry-bin"
+  local home="${SCRATCH_BASE}/selfexec-dry-home"
+  mkdir -p -- "${home}"
+  install_launcher_as_sway "${bindir}"
+
+  local out rc
+  out="$(timeout 20 env -i PATH="${bindir}:/usr/bin:/bin" HOME="${home}" \
+    USER="${USER:-tester}" WSLDESK_DRY_RUN=1 WAYLAND_DISPLAY=wayland-0 \
+    "${bindir}/sway" 2>&1)"
+  rc=$?
+
+  if [[ "${rc}" -ne 0 && "${rc}" -ne 124 ]]; then
+    record PASS "self-exec (dry run): refused too" "exit=${rc} — a broken install is a precondition failure, not a simulated side effect"
+  else
+    record FAIL "self-exec (dry run): refused too" "exit=${rc} output=${out}"
+  fi
+
+  if grep -qF "ACTION exec sway" <<<"${out}"; then
+    record FAIL "self-exec (dry run): does not announce an exec that cannot happen" "found 'ACTION exec sway' in: ${out}"
+  else
+    record PASS "self-exec (dry run): does not announce an exec that cannot happen" "no ACTION exec line"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 
 main() {
   test_refuse_without_wayland_display
@@ -471,6 +769,10 @@ main() {
   test_keymap_absent
   test_keymap_present
   test_missing_wsl_common
+  test_real_run_keymap_absent
+  test_real_run_keymap_present
+  test_self_exec_guard
+  test_self_exec_guard_dry_run
 
   if [[ -e "${REAL_GENERATED_CONF}" ]]; then
     if [[ "$(cat -- "${REAL_GENERATED_CONF}")" == "${REAL_CONF_BEFORE}" ]]; then
