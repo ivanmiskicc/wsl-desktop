@@ -140,6 +140,24 @@ revisions on record, first created 2024-07-28, most recently edited
 26.04/WSLg 1.0.73.2+ regressions as of this research session — this is a
 live support thread, not a finished writeup.
 
+> **[Cross-check 2026-08-12 — the revision NUMBERS in this section do not
+> reconcile, and the archive cannot settle them.]** Three claims below are
+> mutually inconsistent as written: "12 revisions on record" here, "current
+> revision (6, Nov 2025 rewrite)" under *Binary substitution*, and
+> "added revision 9, Aug 2024" under *`monitors.xml`* — a current revision 6
+> cannot postdate a revision 9, and neither sits comfortably under a total of
+> 12. The archived copy
+> (`docs/research/archive/github/tdcosta100-giste28636c2.md`, retrieved
+> 2026-08-11 via `gh api gists/<id>`) records only `created`,
+> `last_activity` and a comment count — **no revision count and no
+> per-revision dates** — so nothing on disk can decide which of the three is
+> wrong, and this marker deliberately does not guess. What the archive *does*
+> confirm, and what everything downstream of this section actually rests on,
+> is the mechanism rather than its chronology: `dpkg-divert`,
+> `update-alternatives` and `monitors.xml` all appear in the retrieved text.
+> Treat the revision numbers as unverified; re-fetch the gist's revision list
+> before quoting any of them.
+
 ### Exact mechanism
 
 The core trick has nothing to do with a special Xwayland invocation — it's
