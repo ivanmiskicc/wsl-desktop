@@ -29,7 +29,10 @@ arguments", never as "the right window was found".
 (v1 ships `xwayland disable` — see step 7 for why, and why turning it on
 makes things worse rather than better), or you want GPU acceleration
 (sway v1 is CPU-rendered; the GPU work is a v2 wlroots patch series,
-`adapters/wlroots/README.md`).
+`adapters/wlroots/README.md`). If what you want is a whole X11 *world*
+rather than the odd X11 app, that is the third family
+([`docs/install-wsl-x11.md`](install-wsl-x11.md)) — but it nests inside
+Hyprland, so it is not an option on this path either.
 
 Everything each step creates — every file, every path, on both sides of
 the WSL boundary — is inventoried in
@@ -389,6 +392,33 @@ source of unfamiliar startup errors on the stock path.
 opening in the Windows browser, greyscale font rendering — is in
 `docs/install-wsl.md` §10 and `docs/traps.md`, and applies here
 unchanged.
+
+## 9. Daily driving: the five keys
+
+Once it is running, these are the keys that matter. The first three drive the
+**Windows** window your whole Linux session lives in; the last two are routed in
+from Windows and handled by sway.
+
+| Key | What it does | Bound in |
+|---|---|---|
+| **$mod+F9** | minimize the WSLg window back to Windows | `sway-wsl.conf` → `winmode minimize 'wlroots - WL*'` |
+| **$mod+F11** | borderless fullscreen over the taskbar | `sway-wsl.conf` → `winmode fullscreen 'wlroots - WL*'` |
+| **$mod+Shift+F11** | back to a normal window | `sway-wsl.conf` → `winmode windowed 'wlroots - WL*'` |
+| **Alt+Tab** | arrives as the chord `Alt`+`F13` → `focus next` | `sway-wsl.conf` |
+| **Alt+F4** | arrives as the chord `Alt`+`F14` → `kill` | `sway-wsl.conf` |
+
+**$mod+Shift+F11 is the one to remember.** Borderless fullscreen removes the
+title bar, so that bind is your only way back out of it from the Linux side.
+
+Two sway-specific notes. The three `winmode` binds pass the window-title
+pattern `'wlroots - WL*'` as a second argument, which the Hyprland path does not
+— that is the argument an old `winmode.ps1` has no parameter for, and the reason
+step 3's version-locked-set note says your `winmode` binds die on this path
+where they survive on that one. And all five depend on both halves of the
+Super-key contract: `super-router.ps1` (step 4) turning the physical key into
+F24, and `wsl-keymap.xkb` (step 5) turning F24 back into `Super_L`/Mod4 and
+restoring the plain `F13`/`F14` keysyms. Everything else is stock sway's own
+default binds — this project rebinds nothing you already had.
 
 ## What is shared with the Hyprland install
 

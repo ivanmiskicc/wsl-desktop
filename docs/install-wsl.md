@@ -13,7 +13,10 @@ This is the **Hyprland** family's walkthrough. For sway and the rest of
 the wlroots family — stock upstream, zero patches, CPU-rendered — see
 [`docs/install-wsl-sway.md`](install-wsl-sway.md) instead; the two share
 the Windows companion, the keymap and the `WSLDESK_HOME` helpers, and
-that document links back here for each shared half.
+that document links back here for each shared half. A third walkthrough,
+[`docs/install-wsl-x11.md`](install-wsl-x11.md), adds a whole X11 world —
+a rootful Xwayland with your own window manager inside it — *on top of*
+this one rather than instead of it; do this document first either way.
 
 Every step notes what it creates/changes and how to remove it again — see
 [Uninstall](#uninstall-everything-from-this-doc) at the end for the full
@@ -427,6 +430,30 @@ itemized list of everything about this stack that could NOT be verified
 without a real Windows host + real WSLg RDP session (this document's
 context is exactly that machine — if you hit one of those items, you're
 the first real signal on it; consider filing what you saw).
+
+## 11. Daily driving: the five keys
+
+Once it is running, these are the keys that matter. The first three drive the
+**Windows** window your whole Linux session lives in; the last two are routed in
+from Windows and handled by Hyprland.
+
+| Key | What it does | Bound in |
+|---|---|---|
+| **Super+F9** | minimize the WSLg window back to Windows | `hyprland-wsl.conf` → `winmode minimize` |
+| **Super+F11** | borderless fullscreen over the taskbar | `hyprland-wsl.conf` → `winmode fullscreen` |
+| **Super+Shift+F11** | back to a normal window | `hyprland-wsl.conf` → `winmode windowed` |
+| **Alt+Tab** | arrives as the chord `Alt`+`F13` → `cyclenext` | `hyprland-wsl.conf` |
+| **Alt+F4** | arrives as the chord `Alt`+`F14` → `killactive` | `hyprland-wsl.conf` |
+
+**Super+Shift+F11 is the one to remember.** Borderless fullscreen removes the
+title bar, so that bind is your only way back out of it from the Linux side.
+
+All five depend on both halves of the Super-key contract: `super-router.ps1`
+(step 7) turning the physical key into F24 on the Windows side, and
+`wsl-keymap.xkb` (step 8) turning F24 back into `Super_L`/Mod4 and restoring the
+plain `F13`/`F14` keysyms. If every one of them is dead at once, check those two
+before anything else. Everything else in the session is stock Hyprland's own
+default binds — this project rebinds nothing you already had.
 
 ## Uninstall (everything from this doc)
 
