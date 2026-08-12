@@ -56,12 +56,15 @@ generated output rule. We never ship a rice of our own as the default. No
 colors, fonts, bars, wallpapers, gaps or animations of ours are anyone's
 starting point; a user who wants a rice brings or writes one, and ours
 would only be one more thing to undo. This is position 3 applied to
-appearance specifically: taste is not load-bearing machinery. Both config
+appearance specifically: taste is not load-bearing machinery. All three config
 packs already conform (`integration/config/hyprland-wsl.conf`,
-`integration/config/sway-wsl.conf` — snippets that set no appearance
-whatsoever), both install walkthroughs implement it literally by starting
-from the compositor's own default config file
-(`docs/install-wsl.md` step 8, `docs/install-wsl-sway.md` step 5), and the
+`integration/config/sway-wsl.conf`, `integration/config/x11shim-wsl.conf` —
+snippets that set no appearance whatsoever; the third has exactly one active
+line in it, a window rule), the two compositor walkthroughs implement it
+literally by starting from the compositor's own default config file
+(`docs/install-wsl.md` step 8, `docs/install-wsl-sway.md` step 5) while the
+third adds a second `source =` line beside the first rather than replacing
+anything (`docs/install-wsl-x11.md` step 3), and the
 rootfs plan inherits the rule rather than relitigating it.
 
 ## Questions to settle

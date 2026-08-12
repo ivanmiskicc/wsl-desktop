@@ -40,7 +40,7 @@ instead of a memory.
 | `xorg-x11-server-Xwayland` | 24.1.9-1.fc42 | 6 — x11shim (`adapters/x11shim/README.md`) | `rpm -q xorg-x11-server-Xwayland` on Fedora 42, 2026-08-12 |
 
 The x11shim adapter needs no version floor to state: every flag it uses
-(`-displayfd`, `-shm`, `-noreset`, `-fullscreen`, `-geometry`, `-auth`) is
+(`-displayfd`, `-shm`, `-noreset`, `-geometry`, `-auth`) is
 present in this build's own `-help` output and has been upstream far longer
 than any Xwayland a supported distro ships. `docs/research/research-x11shim-adapter.md`
 §7 reports 24.1.11 for Fedora 42; the development machine has 24.1.9-1.fc42,

@@ -82,6 +82,62 @@ tools/parity-rig/rig.sh stop
 running, 1 otherwise. `rig.sh stop` is idempotent (safe to call when
 already stopped) and always leaves no pid, no socket, no listening port.
 
+The x11shim family has a third runner, which brings up a whole **nested
+stack** rather than a single compositor — the rig's weston, then our patched
+Hyprland as its client, then a rootful Xwayland as *that* compositor's client,
+then optionally an X11 client inside that:
+
+```
+tools/parity-rig/rig.sh start
+tools/parity-rig/run-xwayland.sh --timeout 60 --geometry 800x600 \
+                                 --client 'python3 /path/to/stimulus.py'
+tools/parity-rig/rig.sh stop
+```
+
+It keeps `run-sway.sh`'s exit contract (`124` SURVIVED / `125` IDENTITY-LOST /
+anything else DIED) and adds one code, `126`, for the X0 hygiene law below.
+`--host <wayland-display>` attaches to an already-running host instead of
+launching Hyprland, which is how a config snippet gets exercised without
+editing the runner. Its real output is four sidecar files derived from
+`--log`: Xwayland's own `WAYLAND_DEBUG` stream, whatever `-displayfd` wrote,
+the client's output, and a `KEY=VALUE` state file. The Xwayland stream is the
+load-bearing one — every presentation claim about this family is an
+`wl_surface.attach` count read off the **X server's own** wire log, never the
+compositor's.
+
+Two details of it are worth knowing before writing anything that uses it.
+Stimulus clients are spawned with both `WAYLAND_DEBUG` **and**
+`WAYLAND_DISPLAY` stripped: the first so two interleaved protocol streams
+cannot inflate an attach count, the second so a toolkit that has a Wayland
+backend cannot quietly become a compositor client instead of an X11 one, which
+is this family's silent-wrong-answer failure mode. And it restores the
+pre-`env.sh` `PATH`/`LD_LIBRARY_PATH` before launching the stock `Xwayland` or
+any client, because `env.sh` puts `build/prefix/lib64` ahead of the system and
+a stock binary must not load our libraries (`docs/traps.md` #24).
+
+## The X0-untouched law
+
+This machine's own live desktop has an X server on `:0`, and gdm has two more
+at `:1024`/`:1025`, all sharing the one real `/tmp/.X11-unix` that a nested X
+server must also bind in. There is no rig-local substitute for that directory,
+so the hygiene rule that keeps the rig from touching the live session is
+stated as a law and asserted mechanically:
+
+**`/tmp/.X11-unix/X0`'s inode and mtime must be byte-identical before and
+after every run.** `run-xwayland.sh` checks it for itself on each individual
+run and exits `126` if it changed; `e2e-x11shim.sh` checks it once around the
+whole battery as well. It is the X11 analogue of `assert-baseline.sh` still
+passing afterwards, and it exists because the failure it guards against is
+silent on both sides: Xtrans unlinks an existing pathname socket before
+binding its own, so a server that takes a display number in use does not
+error — it orphans the previous server on a socket no client can reach by name
+(`docs/traps.md` #18). Every run this project has made recorded X0 at
+`inode=79 mtime=1786516057`, unchanged.
+
+The same law is why nothing in this family lets `-displayfd` choose a display
+number, and why the launcher scans `/proc/net/unix` for abstract sockets
+instead of trusting lock files.
+
 Every process this rig starts is pidfile-anchored — `rig.sh` never uses
 `pgrep`/`pkill` by name (trap 5 in `docs/traps.md`: name/cmdline matching
 finds the querying process itself and has already bitten this project five
