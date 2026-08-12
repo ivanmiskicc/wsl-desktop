@@ -438,3 +438,121 @@ real WSLg session.
 | `winmode`'s **two-argument** path on real Windows (`winmode <mode> '<pattern>'` → `winmode.ps1 -TitlePattern`) | Same — the wrapper's job is to call `powershell.exe` | The wrapper's one-argument shape is byte-identical to before the parameter existed (so the Hyprland path provably cannot regress); the two-argument shape was exercised by a standalone probe in Task 5, not by any test suite — `task5-evidence/winmode-wrapper-args.txt` walks both shapes plus four malformed calls, each stopping exactly where it should (the interop guard for the well-formed ones, the usage message for the rest). A quoted argument survives sway's config `exec` parser, measured against sway 1.12 |
 | The refresh-rate trap (`docs/traps.md` #15) on real WSLg | Never observed outside the rig | Believed environment-independent *by construction*: wlroots' `output_test()` rejects a nonzero-refresh custom mode before any host interaction happens, so no property of the host can change the answer. Still listed here — "the source says it cannot depend on the host" is an argument, not a measurement, and this one costs a single launch to confirm |
 | Host-mode tracking end to end (Windows primary display → `get-display-mode.ps1` → generated `output * mode`) | The Windows half of the chain does not exist here | The Linux half is measured: a generated `output * mode 1600x900` yields exactly 1600×900 back from `swaymsg -t get_outputs`. What the query returns on a real multi-monitor / mixed-DPI Windows setup is untested, as is the `WSLDESK_MODE` escape hatch's ergonomics when it is wrong |
+
+## 11. x11shim v1 — the third family's e2e results
+
+Third suite, third vocabulary-sharing parallel file:
+`tools/parity-rig/e2e-x11shim.sh`, again parallel to the other two rather than
+a flag on either, for the reason `e2e-sway.sh`'s header already gives at
+length. Run it yourself the same way: `tools/parity-rig/e2e-x11shim.sh`, no
+arguments, no sudo.
+
+What this suite brings up is not a compositor but a whole **nested stack**: the
+patched Hyprland on the rig, then a rootful Xwayland as one more client of that
+Hyprland, then an X11 client inside *that*. Its liveness vocabulary therefore
+means something one layer down from §1's and §9's — every attach count below is
+read off **Xwayland's own** `WAYLAND_DEBUG` stream, not the compositor's.
+
+**Result: 22 PASS + 1 XFAIL + 0 FAIL, exit 0** — with **zero patches on both
+sides**, asserted rather than asserted-about: no `patches/` directory under
+`adapters/x11shim`, zero `.patch` files anywhere under it, and the host stack
+still exactly `aquamarine=17 + hyprland=4 = 21`. The run these numbers come
+from was captured at commit `e329cf8`; its transcript is preserved at
+`.superpowers/sdd/2026-08-12-x11shim-adapter-v1/task5-evidence/10-e2e-x11shim.txt`
+(the `.superpowers/` workspace is gitignored, like `build/rig/` above — the
+reproduce command is what travels, not the log). Summary block, lines 27–51 of
+that file, with the long evidence strings elided (`...`) and the label column
+narrowed to fit this page; nothing else is changed:
+
+```
+build-check            PASS  The X.Org Foundation Xwayland Version 24.1.9 (12401009) (stock /usr/bin/Xwayland, -shm documented in its own -help); ZERO patches both sides asserted ... host stack unchanged at aquamarine=17 + hyprland=4 = 21
+rig-start              PASS  headless, 1600x900 ...
+assert-baseline        PASS  no dmabuf global, wl_shm/wl_compositor/xdg_wm_base announced (matches WSLg)
+hyprland-host-up       PASS  pid=265422 (identity-checked ...) on socket wayland-2 (never wayland-1) ... Hyprland 0.56.2 ...
+xwayland-launched      PASS  pid=265585 on :1, identity-checked by the family conjunction (exe realpath + this run's own -auth + no -rootless ...); argv carries -shm and none of -rootful/-ac/-glamor
+true-idle-floor        PASS  0 new wl_surface.attach over a 10s quiet window with NO X11 client connected (count held at 3) ...
+alive-30s              PASS  still running AND still identity-checking 30s after launch (the plan's thesis floor is 30s)
+liveness-client-map    PASS  attach count 3 -> 55 (+52 over 5s, ~10/s) on XWAYLAND'S OWN wire stream with a mapped X11 client ... presenting, not merely surviving
+damage-sample          PASS  52 rects on the X server's own stream; smallest 2.65% of the 598x318 X screen (5040px of 190164px), largest 76800px < full frame ...
+display-confusion      PASS  the stimulus is a client of OUR rootful server (xprop -name found its WM_CLASS on :1) and is NOT a host toplevel ... Note xwayland: 0 on that toplevel is CORRECT: a rootful server is a native Wayland client.
+xside-sanity           PASS  the nested server answers X11: xprop -root carries _XKB_RULES_NAMES ..., xrandr reports a 598x318 screen on 1 connected output(s). Deliberately NOT xlsclients ...
+software-gl-floor      PASS  GL works inside the -shm rootful server: device='llvmpipe (LLVM 20.1.8, 256 bits) ...', direct rendering=Yes, Accelerated=no ...
+shm-control-run        XFAIL INFORMATIONAL ... WITHOUT -shm the server also came up on this host (:2 ... wl_shm buffers=0, dmabuf buffers=3, dmabuf binds=1) ... The rig therefore proves -shm WORKS and can never prove it is NECESSARY ...
+survived-exit-124      PASS  run-xwayland.sh exited 124 = SURVIVED ... TERMed by us rather than dying on its own
+clean-shutdown         PASS  teardown left nothing: Xwayland pid 265585 gone, host Hyprland pid 265422 gone, our own socket /tmp/.X11-unix/X1 present while the server ran and gone after, cookie ... gone, state file gone
+config-snippet-load    PASS  shipped snippet included with one 'source =' line: hyprctl configerrors EMPTY (0 'Config error' lines) — ... the same call on an otherwise identical host loading a mutant copy ... reports 4 'Config error' lines ...
+config-snippet-effect  PASS  snippet loaded via one 'source =' line: the rootful toplevel is class org.freedesktop.Xwayland, size 640,360 = the monitor's logical size (1280x720 @ scale 2), fullscreen: 2; the X screen INSIDE it followed to 640x360 (-geometry resizes for real, no viewport) ...
+restart-survival-3x    PASS  3/3 full nested-stack cycles in ONE rig session, every one exit 124 = SURVIVED (never 0, which would be a clean Xwayland exit reported as DIED) ...
+dirty-restart-kill9    PASS  identity-checked kill -9 of the rootful server mid-run: runner reported DIED at exit 137 (=128+SIGKILL, NOT 124 and NOT 0) ... a fresh nested stack came up and exited 124 on the same rig session
+leftover-sweep-control PASS  positive control: with one leaked Xwayland (pid 296416, our own -auth cookie) and one leaked stimulus client (pid 296471, our own script path) deliberately alive, the sweep named BOTH — so the empty sweep below is a result, not a check that cannot fail
+no-leftover-processes  PASS  nothing left running ... all identity-resolved via /proc/<pid>/exe plus cmdline, never by name; and no cookie files left in /run/user/1000
+x0-untouched           PASS  /tmp/.X11-unix/X0 byte-identical before and after the whole suite (inode=79 mtime=1786516057 ...) ... and all 7/7 runner runs enforced the same law for themselves
+rig-stop-clean         PASS  no pid, no socket, status reports not running
+[e2e-x11shim] ALL CHECKS PASSED (22 passed, 1 known-limitation xfail)
+```
+
+Six of these are worth reading twice:
+
+- **`shm-control-run` is XFAIL on purpose, and it is the honesty constraint in
+  one line.** Without `-shm` the server *also* came up on this host, took the
+  dmabuf path (`wl_shm` buffers 0, dmabuf buffers 3) and lived. That is the
+  opposite of what WSLg would do, and it is expected: this box exposes a real
+  render node, so glamor has a device to use, where WSLg's main device is vgem
+  and glamor dies on the first attach. **The rig proves `-shm` works and can
+  never prove it is necessary.** Necessity rests entirely on patch 0003's
+  WSLg-tested finding and stays a golden-device item in §12. No control run on
+  this rig is ever recorded as a PASS that proves the thesis.
+- **`true-idle-floor` and `liveness-client-map` are each other's control**, on
+  the same log in the same run: 0 new attaches over a 10s quiet window with no
+  X11 client, then 3 → 55 the moment one maps. On real WSLg every frame is an
+  RDP re-encode, so the idle floor is a bandwidth number, not a cosmetic one.
+- **`xside-sanity` deliberately does not use `xlsclients`.** With no window
+  manager in the session nothing sets `WM_STATE`, so it answers empty while
+  clients are perfectly happy — `docs/traps.md` #19. The check reads
+  `xprop -root` and `xrandr` instead, and says so in its own evidence line.
+- **`config-snippet-load` is only worth something because of its negative
+  control.** An empty `hyprctl configerrors` proves nothing on its own, so the
+  suite also loads a mutant copy of the snippet on an otherwise identical host
+  and requires *that* to report 4 `Config error` lines. Validation is
+  `configerrors` only: grepping the compositor log for config errors is
+  vacuously green forever, because Hyprland has no such log channel
+  (`docs/traps.md` #20).
+- **`leftover-sweep-control` exists for the same reason**, one layer over. An
+  empty leftover sweep is not a result unless the sweep can fail, so a leaked
+  Xwayland and a leaked stimulus client are deliberately left alive first and
+  the sweep must name both before its empty answer counts.
+- **`survived-exit-124` asserts `-eq 124` and treats `-eq 0` as a named
+  failure.** A clean Xwayland exit logs `DIED` but returns 0 through the
+  inherited runner contract, so "exit 0" is the one result that would look like
+  success and mean the opposite.
+
+Same battery, same tree, no regressions elsewhere: `e2e.sh` (Hyprland) 15 PASS +
+1 XFAIL and `e2e-sway.sh` 16 PASS + 1 XFAIL, both green back to back with the
+new suite, and the three dry-run suites at 47/60/93
+(`task5-evidence/11-e2e-hyprland.txt`, `12-e2e-sway.txt`, `13-`/`14-`/`15-`).
+Every other shipped file was proven byte-identical to the previous commit by
+`git diff` rather than by inspection.
+
+What §11 does **not** cover, and must not be read as covering: anything
+Windows-side, anything input-related, and `-shm` necessity. §12 is that list.
+
+## 12. x11shim-specific golden-device list
+
+§6 is the Hyprland family's list and §10 the sway family's. These are the
+x11shim items. Two things make this list structurally longer than the other
+two: the family's whole *point* is a keyboard-driven X11 world, and this rig
+advertises **no `wl_seat` at all** — so every keystroke in the design is
+unmeasured by construction, not by omission.
+
+| Item | Why unreachable here | What is known instead |
+|------|----------------------|------------------------|
+| **`-shm` necessity on real WSLg** | This box exposes a real render node (`/dev/dri/renderD128`), so the host can advertise usable dmabuf and glamor has a device. The flagless control server came up and lived here — the opposite of the WSLg answer | `-shm` is proven to WORK: 8 `wl_shm_pool.create_buffer`, zero `zwp_linux_buffer_params_v1` and zero `wl_drm` buffers, with Xwayland never even binding `wl_drm` or `zwp_linux_dmabuf_v1` although the host advertised both. Necessity rests on patch 0003's WSLg-tested vgem finding, one layer up |
+| **Keymap propagation** (`wl_keyboard.keymap` actually arriving) | The rig's host announces `wl_seat` with `capabilities(0)` → no `wl_keyboard` → no keymap event is ever sent. Measured, not assumed: `wl_seat#17.name("Hyprland")` then `capabilities(0)`, and Xwayland fell back to its own default (`setxkbmap -query`: evdev/pc105/us) | Only the *fallback* branch has ever executed live, and it works end to end: `xkbcomp -w0` validates the file (61687 compiled bytes), the live nested server has 0 `<FK24> → Super_L` lines before the load and 1 read back out of the running server after. The "it already arrived" branch has never run. The manual `rig.sh start --rdp` + `view.sh` procedure that *could* settle it is written out in the x11shim task-2 report §7 |
+| **The routed keys reaching a window manager inside the nested session** (Super→F24→`Super_L`, Alt+Tab→`Alt+F13`, Alt+F4→`Alt+F14`) | No `wl_seat`, no keystroke, and no window manager: this machine has no `i3`, `openbox` or `twm` installed and no way to install one | The keymap file demonstrably produces those keysyms (`xkbcomp -w0 -xkb` expansion), and the router's Windows half is syntax- and compile-verified as everywhere else. The bind examples in `docs/install-wsl-x11.md` step 4 are written from upstream documentation and have **never been run** — the doc says so in place |
+| **Hyprland's own binds still firing while the X window is focused** | Same: no seat, no focus, no keystroke | Expected by construction — a compositor bind is matched before the key is forwarded to any client — and stated as an expectation rather than a result in both the snippet and the install doc. This is the one that decides whether Super+Shift+F11 can get you out of fullscreen with an X session inside |
+| **`winmode` fullscreen/windowed/minimize with an X session inside** | Requires a real WSLg host window and a real keystroke; neither exists here | The nesting argument is sound and partly checked: the rootful server is a Hyprland client, not a second WSLg-presented window, so there is still exactly one host window for `winmode` to drive. That the *call* is made correctly is inherited from the Hyprland family's own verification; that the right window is found is golden-device on all three families |
+| **`/tmp/.X11-unix` under Ubuntu 26.04's read-only layout, with a SECOND X server in play** | This machine has an ordinary writable `/tmp/.X11-unix`; the read-only-mount layout only exists on that distro under WSL | The Hyprland launcher's converger handles four layouts including that one, and has already run by the time this launcher starts — this one only ever *reads* the directory. What is untested is the combination: a converged read-only layout with our server binding a second socket beside WSLg's `X0` |
+| **Multi-monitor** | The rig has exactly one output, `1280x720 @ scale 2`, in every run ever made | The `-geometry` path is proven to track the toplevel 1:1 (an 800x600 start became exactly the compositor's 640x360 logical output). Nothing is known about what a second output does to a rootful X screen |
+| **Per-app `d3d12` stability inside the nested session** | No `/dev/dxg` here, so the `d3d12` gallium module resolves but cannot create a screen. The pin fails at screen creation rather than loading | The composition mechanism *is* measured (`docs/traps.md` #21), and so is the fact that the nested world can be accelerated at all — `GALLIUM_DRIVER=zink` gave a real hardware context inside the `-shm` server. On WSLg the d3d12 pin will LOAD, so the documented failure message will not appear; expect a silently accelerated context, which on Intel Arc/Xe is the black-at-full-FPS one |
+| **The launcher's `assert_socket_is_ours` CONTESTED and not-ours branches** | Both require another process to bind our display number in the window between the scan and the assertion. Nothing on this box does that, and forcing it would be simulating the check rather than testing it | The classifier was reviewed against a real `/proc/net/unix` including the detail that makes CONTESTED a true positive (accepted server-side sockets inherit the listener's path, so a foreign inode at our path is not a reading artefact). The *ours-alone* branch runs on every single launch and is heavily exercised; the two failure branches have never fired live, and both are deliberately non-fatal — by the time they run the session is already starting, and a wrong answer is something to shout about rather than tear a working session down over |
+| **The launcher winning the display race in production** | It scans, then binds, and nothing reserves the number in between | An inference from the mechanism, not a measurement. The post-start assertion reports a loss rather than preventing one, and the gap is named here rather than papered over. In practice the launcher starts long after the session's own servers, which is when the scan is at its most reliable |
