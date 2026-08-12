@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # wsl-common.sh — the plumbing shared by the wsl-desktop launchers
-# (integration/launcher/hyprland and integration/launcher/sway).
+# (integration/launcher/hyprland, integration/launcher/sway and
+# integration/launcher/xwayland-wsl).
 #
 # SOURCED, never executed: this file only defines constants and functions.
 # It deliberately does not `set -euo pipefail` — the sourcing launcher
 # already does, and a sourced file changing the caller's shell options
 # would be a surprise. It must live in the SAME DIRECTORY as the launcher
-# that sources it (both launchers resolve it relative to their own path),
+# that sources it (each launcher resolves it relative to its own path),
 # so installing a launcher to ~/.local/bin means installing this next to
 # it — see docs/install-wsl.md.
 #
@@ -14,13 +15,16 @@
 # line: log()/err() print "[<tag>] ..." so each launcher's diagnostics stay
 # exactly what they were when it carried its own copy of these functions.
 #
-# What lives here is only what BOTH launchers genuinely need:
+# What lives here is what the launchers genuinely share:
 #   * dry-run plumbing — is_dry_run/announce_action/set_env, i.e. the
 #     EXPORT/ACTION contract both launchers' test suites parse
 #   * log/err
 #   * WSLDESK_HOME resolution and the .ps1 paths under it
 #   * invoke_powershell_ps1 (wslpath -w + -File, never -Command)
 #   * require_wslg — the refuse-without-WAYLAND_DISPLAY guard
+#   * refuse_self_exec — the refuse-to-run-ourselves guard (used by the
+#     xwayland-wsl launcher; the sway launcher keeps its own inline copy,
+#     see that function's comment)
 #   * query_display_mode / resolve_scale — the WSLDESK_MODE and
 #     WSLDESK_SCALE overrides and the host display-mode query behind them
 #   * schedule_window_restore — the backgrounded restore-window.ps1 retry
@@ -35,11 +39,14 @@
 # exactly one caller into a shared file buys nothing but distance between
 # a function and the thing that uses it.
 #
-# Not every function here is called by both launchers either:
+# Not every function here is called by every launcher either.
 # resolve_scale is hyprland-only in v1 (sway's generated config carries no
 # scale directive). It lives here because WSLDESK_SCALE is a shared
 # contract name whose one validator should not fork the day sway starts
-# emitting `output * scale`.
+# emitting `output * scale`. refuse_self_exec likewise has exactly one
+# caller today (xwayland-wsl): the sway launcher keeps the inline copy it
+# mutation-tested rather than re-pointing it here — see that function's
+# own comment for why that is deliberate and not an oversight.
 
 # ---------------------------------------------------------------------------
 # Diagnostics + the dry-run contract
@@ -118,6 +125,59 @@ require_wslg() {
     err "This launcher only runs inside a WSL2 distro with WSLg enabled (Windows 11, or Windows 10 21H2+ with WSLg installed)."
     exit 1
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Refuse to run ourselves
+# ---------------------------------------------------------------------------
+
+# refuse_self_exec <command> [context] — refuse, with a clear message and a
+# nonzero exit, when <command> resolves to the very script that sourced this
+# file.
+#
+# The failure this exists to prevent has been measured: install a launcher
+# under the name of the thing it hands over to, and it finds ITSELF, runs
+# again, finds itself again — 2488 recursive passes in 15 seconds when the
+# sway launcher hit it, presenting as a hang with nothing in the output
+# naming the cause (.superpowers/sdd/2026-08-11-wlroots-adapter-v1/
+# task-wave-evidence/selfexec-guard-mutation.txt).
+#
+# <command> may be a bare name (resolved through PATH, so a `sway` or an
+# `xwayland-wsl` that resolves back here is caught) or a path (resolved with
+# readlink, so a symlinked install is caught as well as a copy). Anything
+# that resolves elsewhere, or does not resolve at all, is left completely
+# alone: a command that is simply missing produces its own clear error from
+# whatever tries to run it, and that is not this guard's business.
+#
+# [context] is a short phrase naming HOW the command was about to be used
+# ("as the session command"), because a shared guard cannot know that and
+# the message is useless without it.
+#
+# The sway launcher keeps its own inline copy of this check on purpose — it
+# is mutation-tested behind that family's 60-check suite, and re-pointing it
+# here would buy nothing; harmonizing the two is on the x11shim plan's
+# deferred list rather than done in passing.
+refuse_self_exec() {
+  local target="$1" context="${2:-}" self resolved
+
+  # The outermost entry in BASH_SOURCE is the script that sourced this file
+  # — i.e. the launcher itself, whatever name it was installed under.
+  self="$(readlink -f -- "${BASH_SOURCE[${#BASH_SOURCE[@]} - 1]}" 2>/dev/null || true)"
+
+  if [[ "${target}" == */* ]]; then
+    resolved="$(readlink -f -- "${target}" 2>/dev/null || true)"
+  else
+    resolved="$(command -v -- "${target}" 2>/dev/null || true)"
+    if [[ -n "${resolved}" ]]; then
+      resolved="$(readlink -f -- "${resolved}" 2>/dev/null || printf '%s' "${resolved}")"
+    fi
+  fi
+
+  [[ -n "${self}" && -n "${resolved}" && "${self}" == "${resolved}" ]] || return 0
+
+  err "refusing to run '${target}'${context:+ ${context}}: it resolves to this launcher itself (${resolved})."
+  err "Left alone, this script would start itself over and over instead of ever running the real thing — which looks like a hang, not a misnamed install."
+  exit 1
 }
 
 # ---------------------------------------------------------------------------
