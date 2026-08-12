@@ -27,3 +27,21 @@ Installed by the user (not by any script — no sudo, ever, in scripts) to suppo
 - `wl-clipboard`
 - `xclip`
 - `xorg-x11-server-Xwayland`
+
+### Runtime versions actually tested
+
+Nothing in this section is pinned or built — an adapter uses whatever the
+distro ships. This table records the version a family was actually *tested*
+against, so that a later "works for me" can be compared against a number
+instead of a memory.
+
+| Package | Tested version | Family | How it was read |
+| --- | --- | --- | --- |
+| `xorg-x11-server-Xwayland` | 24.1.9-1.fc42 | 6 — x11shim (`adapters/x11shim/README.md`) | `rpm -q xorg-x11-server-Xwayland` on Fedora 42, 2026-08-12 |
+
+The x11shim adapter needs no version floor to state: every flag it uses
+(`-displayfd`, `-shm`, `-noreset`, `-fullscreen`, `-geometry`, `-auth`) is
+present in this build's own `-help` output and has been upstream far longer
+than any Xwayland a supported distro ships. `docs/research/research-x11shim-adapter.md`
+§7 reports 24.1.11 for Fedora 42; the development machine has 24.1.9-1.fc42,
+and the figure above is the measured one, not the predicted one.

@@ -19,7 +19,7 @@ directly against WSLg's Weston, and not GPU-accelerated via glamor either
 way.**
 
 This isn't a guess extrapolated from tdcosta100's reports. It's forced by a
-patch already merged in this repo. `adapters/hyprland/patches/hyprland/0003-feat-xwayland-spawn-Xwayland-with-shm-unconditionally.patch`
+patch already merged in this repo. `adapters/hyprland/patches/hyprland/0003-feat-xwayland-spawn-Xwayland-with-shm-unconditionall.patch`
 records, from direct testing against our own patched aquamarine, exactly
 what happens when Xwayland's glamor is left to initialize against a Wayland
 compositor whose dmabuf main device is vgem: **glamor initializes without
@@ -81,6 +81,52 @@ Hyprland" being strictly better than "direct on WSLg" for the shm-only
 path specifically, since that half is architectural reasoning from the
 same evidence, not something tested here. Flagged in §8 as the adapter's
 first empirical checkpoint.
+
+> **Correction (2026-08-12, x11shim v1 Task 1) — `-rootful` is not a flag,
+> and the command line printed above fails outright.** This document prints
+> the launch command as `Xwayland -rootful -fullscreen -shm` in §0 (twice,
+> in the paragraph above and in list item 3), §4, §5, §6 and §8. Run
+> verbatim, that command never starts a server: it exits **1** with
+> `Unrecognized option: -rootful`, prints the full usage dump and then
+> `(EE) Fatal server error: (EE) Unrecognized option: -rootful`. Measured
+> on this machine against stock `xorg-x11-server-Xwayland 24.1.9-1.fc42`;
+> transcript at
+> `.superpowers/sdd/2026-08-12-x11shim-adapter-v1/task1-evidence/xwayland-rootful.txt`
+> (that directory is gitignored, so the file is local to the machine the
+> work was done on, not part of the commit).
+>
+> The document's own §2 already states the correct rule in prose —
+> "rootful is not a separate mode requiring an explicit `-rootful` flag —
+> it's what Xwayland does by default" — and §7 writes it as
+> "`-rootful` (implicit)". Only the pasted command lines are wrong, and
+> they are wrong consistently, which is how the error survived to being
+> quoted six times. Rootful is simply the **absence of `-rootless`**.
+>
+> The v1 argv, per
+> `docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md`, is exactly:
+> `-displayfd <fd> -shm -noreset -fullscreen` (or `-geometry WxH`)
+> `-auth <cookie file>`. Never `-ac`, never `-glamor`.
+>
+> **The wrong command lines are left in place** — a research document
+> records what was researched, the same convention under which
+> `docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md` keeps its own
+> corrected-after-the-fact `output * mode` line. Each site carries a short
+> marker pointing back here. Note that the plan's "Research corrections"
+> list enumerates §0, §5, §6 and §8; the §4 occurrence (under "Display
+> manager vs. startx-style") was found while applying the correction and is
+> marked too.
+
+> **Correction (2026-08-12, x11shim v1 Task 1) — patch filename fixed, not
+> just marked.** The `-shm` patch cited in the paragraph above was written
+> as `…0003-feat-xwayland-spawn-Xwayland-with-shm-unconditionally.patch`.
+> No such file exists: `git format-patch` truncates the subject at 52
+> characters, so the file on disk is
+> `…0003-feat-xwayland-spawn-Xwayland-with-shm-unconditionall.patch`
+> (one `l`, no `y`). This one **was** corrected in the text rather than
+> merely annotated, because a filename's only job is to resolve — unlike
+> the `-rootful` command lines above, it records no claim worth preserving
+> in its broken form. Recorded here so the edit is disclosed rather than
+> silent.
 
 ---
 
@@ -369,6 +415,11 @@ need to solve: no GDM/LightDM config, no `multi-user.target` vs
 Xwayland's own XRandR view is decoupled via the viewport protocol per
 §2).
 
+> **Correction (2026-08-12, x11shim v1 Task 1):** `-rootful` in the command
+> line above is not a flag — see §0's correction block. Rootful is the
+> absence of `-rootless`; the v1 argv is `-displayfd <fd> -shm -noreset
+> -fullscreen -auth <cookie file>`.
+
 ### dbus/systemd needs, still relevant even nested
 
 A full X11 WM/DE (i3, XFCE, MATE, Cinnamon) run as a Hyprland client still
@@ -430,6 +481,13 @@ the host WSLg window one layer up. `xwayland-run` (§2) is worth adapting
 as a reference for the launch-sequence plumbing rather than
 reimplementing from first principles.
 
+> **Correction (2026-08-12, x11shim v1 Task 1):** `-rootful` in the command
+> line above is not a flag — see §0's correction block. Also, v1 does
+> **not** auto-pick the display number "the same approach as tdcosta100's
+> wrapper": that wrapper probes `:1` through `:100` for a free slot, which
+> races. v1 uses Xwayland's own `-displayfd`, which is race-free and
+> upstream.
+
 ### Super key
 
 **Reuses `super-router.ps1` unchanged.** The Windows-side keyboard hook
@@ -450,6 +508,46 @@ binding, not part of the router's guaranteed contract, and doesn't
 automatically transfer to arbitrary X11 WMs — those would need their own
 equivalent binds if wanted, or can ignore the F13/F14 deliveries entirely
 and only pick up Super/F24.
+
+> **Correction (2026-08-12, x11shim v1 Task 1) — the "own X11-side keymap
+> fix" above is the direct-on-WSLg answer, not the nested one.** The
+> paragraph says a WM inside the nested session needs its **own**
+> `setxkbmap`/`xmodmap` mapping of FK24 to `Super_L`/Mod4. That is right
+> for architecture (a), where Xwayland is the only thing on the socket. It
+> is the wrong shape for the architecture §0 actually recommends.
+>
+> A nested Xwayland is a Wayland client with a `wl_keyboard`, and by
+> default it installs the **compositor's** keymap — the one delivered over
+> `wl_keyboard.keymap` — into the X server it is running. The mechanism is
+> not inferred: `Xwayland -help` on 24.1.9 lists
+> `-nokeymap  ignore keymap from the Wayland compositor`, and a flag that
+> exists to *opt out* establishes that taking the compositor's keymap is
+> what happens when you do not. Transcript at
+> `.superpowers/sdd/2026-08-12-x11shim-adapter-v1/task1-evidence/xwayland-keymap-flags.txt`
+> (gitignored, local to the development machine). So the FK24 → `Super_L`
+> + Mod4 mapping that `integration/keymap/wsl-keymap.xkb` already installs
+> into Hyprland is *expected* to arrive in the nested X server for free,
+> and a second, hand-written X11-side mapping would be duplicating a
+> translation that already happened one layer up.
+>
+> Where it does **not** arrive, the fix is to load the very same file into
+> the running server — `xkbcomp integration/keymap/wsl-keymap.xkb $DISPLAY`
+> — not to hand-write an equivalent with `setxkbmap`/`xmodmap`. One file,
+> one contract, two consumers; `xkbcomp` 1.5.0 is present on this machine.
+>
+> **Neither half is claimed as measured.** Which of the two actually
+> happens is Task 2's job to find out, and the parity rig **cannot settle
+> it**: the rig is headless with no `wl_seat`, so the host advertises no
+> keyboard capability, so no `wl_keyboard.keymap` event is ever sent and
+> the propagation path is not exercised at all. Expect an XFAIL there with
+> that reason recorded, a manual `rig.sh start --rdp` + `view.sh` procedure
+> documented as the thing that could settle it, and the result on
+> `docs/verification.md`'s golden-device list either way.
+>
+> Unchanged by this correction: the rest of the paragraph is right. The
+> ALT+F13/ALT+F14 delivery contract really is Hyprland-side convenience
+> binding rather than part of the router's guarantee, and binding those
+> combos inside the nested world stays the user's WM's job.
 
 ### winmode reuse
 
@@ -510,6 +608,19 @@ as it is for Hyprland today, per `docs/parity-rig.md`'s documented
 path itself, but is useful once the launcher variant exists, for the same
 reason it's useful for Hyprland today).
 
+> **Correction (2026-08-12, x11shim v1 Task 1):** `-rootful` in the command
+> line above is not a flag — see §0's correction block.
+>
+> Two additions to this section's "no rig changes needed" claim, neither
+> contradicting it. First, "confirm it survives startup" is not a
+> sufficient test: SURVIVED alone is never a result in this project, and
+> the v1 plan requires `wl_surface.attach` growth on Xwayland's **own**
+> `WAYLAND_DEBUG` stream against a mapped X11 client as stimulus, plus a
+> measured true-idle floor. Second, the rig gains one hygiene law this
+> section does not anticipate, because the X server writes into the real
+> `/tmp/.X11-unix` beside this machine's live `X0`: `X0`'s inode and mtime
+> must be identical before and after every run.
+
 ---
 
 ## 7. Versions/packaging
@@ -546,6 +657,30 @@ reason it's useful for Hyprland today).
 
 ## 8. Open questions / follow-ups (not resolved this session)
 
+> **Correction (2026-08-12, x11shim v1 Task 1) — this section is the whole
+> of the forward plan; there is no task breakdown here.** Item 1 below
+> ("first concrete task for whoever picks this up") is a single sentence of
+> next-step, not a decomposition, and nothing after it breaks the work into
+> tasks. Recorded because the v1 plan
+> (`docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md`) was written
+> from §0–§7 of this document plus the two already-executed plans
+> (`docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md`,
+> `docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md`) — **not** from
+> a breakdown at the end of this file, because no such breakdown exists.
+> Anyone looking for one should stop looking; the plan file is the
+> breakdown.
+>
+> Status of the four items below, as of the plan: item 1 is v1's Task 2 and
+> is the thesis the whole plan turns on. Item 2 (`xwayland-glamor-gbm.c`'s
+> EGL context-creation code, never read because
+> `gitlab.freedesktop.org` was Anubis-gated) stays open and is v2's
+> problem — v1 declines glamor entirely, so it does not need closing first.
+> Item 3 (`xwayland-run`) is explicitly deferred: `-displayfd` plus `xauth`
+> covers what v1's launcher needs, and the README that would have justified
+> vendoring was never readable. Item 4 (RAIL window-title behavior for a
+> second WSLg-presented window) stays moot for the same reason it was moot
+> when written — nesting means there is only ever one WSLg host window.
+
 1. **Empirical verification of §0's recommendation.** Everything here is
    derived by rigorous analogy from patch 0003's tested finding plus
    Xwayland's documented flag semantics — it was not independently run
@@ -553,6 +688,8 @@ reason it's useful for Hyprland today).
    task for whoever picks this up: `rig.sh start` + `run-hyprland.sh`,
    then `Xwayland -rootful -fullscreen -shm` as a client, confirm it
    survives and presents.
+   *(Correction, 2026-08-12, x11shim v1 Task 1: `-rootful` is not a flag —
+   see §0's correction block.)*
 2. **`xwayland-glamor-gbm.c`'s EGL context-creation code** (as opposed to
    the device-negotiation code already read via the GitHub mirror) was
    not directly inspected — `gitlab.freedesktop.org` was Anubis-gated for
