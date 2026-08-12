@@ -203,9 +203,16 @@ owning group when it's unreadable; if that group is neither `video` nor
 
 ```sh
 mkdir -p ~/.local/bin
-cp integration/launcher/hyprland ~/.local/bin/hyprland
+cp integration/launcher/hyprland      ~/.local/bin/hyprland
+cp integration/launcher/wsl-common.sh ~/.local/bin/wsl-common.sh
 chmod +x ~/.local/bin/hyprland
 ```
+
+Both files, together. `wsl-common.sh` is the plumbing the launcher shares
+with the sway one (the WSLg guard, the display-mode query, the PowerShell
+interop, the window-restore loop); the launcher resolves it relative to
+its own location and refuses to start with a clear message if it isn't
+there. It is sourced, not executed, so it needs no `chmod +x`.
 
 **`docs/traps.md` #1 — do not put this anywhere else.** Hyprland's own
 cmake install step (step 2, above) writes a *lowercase* `hyprland` symlink
@@ -397,7 +404,7 @@ software rendering).
 | `/etc/modules-load.d/vgem.conf` | system, `sudo`-owned | 4 |
 | `video` group membership | system account state | 4 |
 | `recipes/wsl-dri-udev` (if installed) | see its own README | 4 |
-| `~/.local/bin/hyprland` | your `PATH` | 5 |
+| `~/.local/bin/hyprland`, `~/.local/bin/wsl-common.sh` | your `PATH` | 5 |
 | `~/.local/share/wsl-desktop/` (4 files) | `WSLDESK_HOME` | 6 |
 | Windows companion (`super-router.ps1` etc.) | Windows-side, see its own doc | 7 |
 | `~/.config/hypr/wsl-keymap.xkb`, `~/.config/hypr/hyprland-wsl.conf`, `~/.config/hypr/wsl-generated.conf` | your Hyprland config dir | 8 |
@@ -427,7 +434,7 @@ sudo gpasswd -d "$(id -un)" video
 # From Windows PowerShell: wsl --shutdown
 
 # 5
-rm -f ~/.local/bin/hyprland
+rm -f ~/.local/bin/hyprland ~/.local/bin/wsl-common.sh
 
 # 6
 rm -rf ~/.local/share/wsl-desktop
