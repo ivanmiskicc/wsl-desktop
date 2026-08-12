@@ -41,9 +41,11 @@ binary inside the compositor family 1 already builds.
   finding recorded in
   `adapters/hyprland/patches/hyprland/0003-feat-xwayland-spawn-Xwayland-with-shm-unconditionall.patch`,
   where the fix for Hyprland's *own* rootless Xwayland was to pass `-shm`
-  unconditionally. The rootful server one layer down hits the same wall
-  and takes the same escape, with the difference that `-shm` is a stock
-  flag rather than a patch: `Xwayland -help` on 24.1.9 lists
+  unconditionally. The rootful server one layer down is expected to hit the
+  same wall and take the same escape — the extension from that tested
+  rootless finding to our untested rootful one is the inference Task 2 goes
+  and checks — with the difference that `-shm` is a stock flag rather than
+  a patch: `Xwayland -help` on 24.1.9 lists
   `-shm  use shared memory for passing buffers` and, on the next line,
   that it is incompatible with `-glamor`.
 - **Rootful is the absence of `-rootless`, not a `-rootful` flag.**
@@ -60,8 +62,11 @@ binary inside the compositor family 1 already builds.
   host window. The Super-key router (`integration/windows/super-router.ps1`
   and the FK13/FK14/FK24 contract in `integration/keymap/wsl-keymap.xkb`),
   `integration/windows/winmode`, host display-mode probing, the vgem
-  setup and the `/tmp/.X11-unix` converger all keep working unchanged and
-  are not reimplemented here. Direct-on-WSLg would have had to re-solve
+  setup and the `/tmp/.X11-unix` converger are all *expected* to keep
+  working unchanged — research §5's own heading for the `winmode` half is
+  "Likely transfers, not yet verified" — and none of them is reimplemented
+  here. The second half is a fact about our code; the first is a prediction
+  awaiting a golden-device pass. Direct-on-WSLg would have had to re-solve
   every one of them.
 - **What v1 actually consists of**, once the plan's tasks land: a session
   launcher, a Hyprland config snippet the user includes deliberately, a
