@@ -269,18 +269,34 @@ fix_x11_unix_symlink() {
 # there, and a non-directory can't contain one either). Detect which of
 # the two it actually is just for accurate messaging.
 fix_x11_unix_missing() {
-  local state_desc="does not exist"
-  [[ -e "${X11_UNIX}" && ! -d "${X11_UNIX}" ]] && state_desc="exists but is not a directory"
+  local state_desc="does not exist" occupied=0
+  if [[ -e "${X11_UNIX}" && ! -d "${X11_UNIX}" ]]; then
+    state_desc="exists but is not a directory"
+    occupied=1
+  fi
 
   if is_dry_run; then
     announce_action "sudo -n mkdir -m 1777 ${X11_UNIX} (currently ${state_desc})"
     return 0
   fi
   if ! sudo -n mkdir -m 1777 -- "${X11_UNIX}" 2>/dev/null; then
-    err "${X11_UNIX} ${state_desc} and sudo -n could not create a real directory there — XWayland/X11 apps will not work until this is fixed by hand."
-    print_x11_unix_sudoers_hint
+    # Which of the two states we are in changes what actually went wrong,
+    # and the sudoers hint is only relevant to one of them: mkdir(2) on an
+    # occupied path fails EEXIST for root exactly as it does for us, so
+    # naming sudo as the obstacle there sends the user off to write a
+    # sudoers rule that cannot possibly help. The path has to be cleared
+    # first, by whoever owns whatever is sitting on it.
+    if [[ "${occupied}" -eq 1 ]]; then
+      err "${X11_UNIX} ${state_desc}, so a directory cannot be created there — XWayland/X11 apps will not work until this is fixed by hand."
+      err "Nothing about this is a privilege problem: mkdir fails on an occupied path for root too. Remove or rename whatever is at ${X11_UNIX} (check what it is first: ls -ld ${X11_UNIX}), then start this launcher again."
+    else
+      err "${X11_UNIX} ${state_desc} and sudo -n could not create a real directory there — XWayland/X11 apps will not work until this is fixed by hand."
+      print_x11_unix_sudoers_hint
+    fi
     return 0
   fi
+  # Reachable only from the genuinely-absent state: mkdir cannot succeed
+  # against an occupied path, so this claim holds wherever it can print.
   log "created ${X11_UNIX} as a real 1777 dir (it did not previously exist)."
 }
 

@@ -150,8 +150,19 @@ query_display_mode() {
   fi
 
   local out rc
-  out="$(invoke_powershell_ps1 "${GET_DISPLAY_MODE_PS1}")"
-  rc=$?
+  # `out="$(...)"; rc=$?` reads correctly but isn't safe here: the sourcing
+  # launchers run under `set -e`, where a command substitution that exits
+  # nonzero makes the whole assignment a failing simple command and aborts
+  # the script before `rc=$?` is ever reached — so every branch below
+  # (including the powershell.exe-missing message) would be dead on exactly
+  # the failures they exist to explain. Wrapping the assignment as an
+  # if/else condition makes it -e-exempt; same idiom as
+  # tools/parity-rig/run-hyprland.sh's and run-sway.sh's status captures.
+  if out="$(invoke_powershell_ps1 "${GET_DISPLAY_MODE_PS1}")"; then
+    rc=0
+  else
+    rc=$?
+  fi
   if [[ "${rc}" -eq 2 ]]; then
     err "powershell.exe not found on PATH — this launcher only works inside WSL with Windows interop enabled."
     err "Set WSLDESK_MODE=WxH@Hz to skip this query and run anyway."

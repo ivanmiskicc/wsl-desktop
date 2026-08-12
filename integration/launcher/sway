@@ -47,9 +47,11 @@ set -euo pipefail
 # as `EXPORT name=value`; every side effect (file writes, PowerShell
 # calls, backgrounding, the final exec) is printed as `ACTION
 # <description>` instead of being performed; the script then exits 0
-# having done nothing side-effectful. The one exception is step 1: a
-# missing WAYLAND_DISPLAY is an environment precondition failure, not a
-# side effect, and is refused identically in dry-run and real runs.
+# having done nothing side-effectful. Two things are exceptions, both for
+# the same reason — they are environment/install precondition failures,
+# not side effects, so they are refused identically in dry-run and real
+# runs: step 1's missing WAYLAND_DISPLAY, and step 5's self-exec guard
+# (PATH's `sway` resolving back to this file; see step5_exec_compositor).
 #
 # Env var overrides:
 #   WSLDESK_MODE=WxH@Hz     skip the Windows display-mode query, use this
@@ -258,7 +260,43 @@ EOF
 # (~/.config/sway/config), and whether the binary came from this repo's
 # build/prefix or the distro's package is the user's PATH decision, not
 # ours.
+#
+# SELF-EXEC GUARD. `exec sway` searches PATH, and this launcher is a file
+# with a name — install it as `sway` somewhere on PATH ahead of the real
+# compositor and the line below finds THIS SCRIPT again, which runs main()
+# again, which reaches this line again. Not theoretical: measured at 833
+# recursive passes in 5 seconds before the probe's own cap stopped it
+# (task6-evidence/install-name-recursion-probe.txt). Nothing about the
+# failure names the cause — it looks like a hang, not a misnamed install.
+# docs/install-wsl-sway.md therefore standardises on the name `sway-wsl`,
+# and this refuses to hand over when PATH's `sway` resolves back to us.
+#
+# Compared as realpaths so a symlinked install (~/.local/bin/sway ->
+# the repo file) is caught too, not just a copy. A `sway` that resolves
+# anywhere else is the normal case and runs untouched; no `sway` on PATH
+# at all is left exactly as it was — `exec` reports command-not-found,
+# which is already a clear message and not this guard's business.
+#
+# The check runs in dry-run too, and refuses there as well. That makes it
+# the second precondition exception alongside require_wslg (see this
+# file's header): a launcher that cannot legally exec is a broken INSTALL,
+# not a side effect being simulated, and a dry run that reported
+# `ACTION exec sway` here would be reporting something that cannot happen.
 step5_exec_compositor() {
+  local self target
+  self="$(readlink -f -- "${WSLDESK_LAUNCHER_DIR}/$(basename -- "${BASH_SOURCE[0]}")" 2>/dev/null || true)"
+  target="$(command -v sway 2>/dev/null || true)"
+  if [[ -n "${target}" ]]; then
+    target="$(readlink -f -- "${target}" 2>/dev/null || printf '%s' "${target}")"
+  fi
+
+  if [[ -n "${self}" && -n "${target}" && "${self}" == "${target}" ]]; then
+    err "refusing to exec: 'sway' on PATH resolves to this launcher itself (${target})."
+    err "Installed under the name 'sway', this script would exec itself over and over instead of ever starting the compositor."
+    err "Install it as 'sway-wsl' (that is the name docs/install-wsl-sway.md step 3 uses, for exactly this reason), or put the real sway ahead of it on PATH."
+    exit 1
+  fi
+
   if is_dry_run; then
     announce_action "exec sway"
     exit 0
