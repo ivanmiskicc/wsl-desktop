@@ -34,7 +34,7 @@ break, and the diagnostics must make a stranger's bug report actionable.
 |---|---|---|---|---|
 | **NVIDIA** (discrete) | Expected working | Yes | An earlier private build of this stack ran the full desktop accelerated on NVIDIA; Hyprland upstream also carries NVIDIA-specific paths worth watching | NVIDIA discrete GPU on real WSLg — pass pending for this repository |
 | **AMD** (iGPU/discrete) | Expected working; unverified | Yes | Competitor (techneut92) reports d3d12 hardware-accelerated on AMD | Parity rig only, on Linux with an AMD Radeon 780M; real WSLg needs Windows on bare metal or a cloud AMD instance — a KVM guest cannot test it |
-| **Intel** (Arc / Xe iGPU) | **Known broken** — d3d12 renders black *at a full frame rate*; llvmpipe fallback required | Yes | Upstream [microsoft/wslg#1330](https://github.com/microsoft/wslg/issues/1330) (opened 2025-05-10, open): Arc 140T, `glxgears` black at 228-278 FPS, `GL_RENDERER` "D3D12 (Intel(R) Arc(TM) Graphics)", Windows 10.0.26100, WSL 2.4.13.0, Mesa 24.2.8. Same symptom techneut92 reported on Arc Xe (Meteor Lake); his installer detects Intel and forces llvmpipe by default (MIT, credited) | Not tested — a discrete Arc A310 next to another GPU is the cheapest reproduction (see coverage below) |
+| **Intel** (Arc / Xe iGPU) | **Known broken** — d3d12 renders black *at a full frame rate*; llvmpipe fallback required | Yes | Upstream [microsoft/wslg#1330](https://github.com/microsoft/wslg/issues/1330) (opened 2025-05-10, open): Arc 140T, `glxgears` black at 228-278 FPS, `GL_RENDERER` "D3D12 (Intel(R) Arc(TM) Graphics)", Windows 10.0.26100, WSL 2.4.13.0, Mesa 24.2.8. Corroborated across the whole Xe2/Arc iGPU tier by [microsoft/WSL#12634](https://github.com/microsoft/WSL/issues/12634) (opened 2025-02-25, still active 2026-08-07): Meteor/Arrow/Lunar/Panther Lake, black `glxgears`, `dxgkio_query_adapter_info Ioctl failed: -22`, workaround llvmpipe or a hand-built Mesa `dzn`. Same symptom techneut92 reported on Arc Xe (Meteor Lake); his installer detects Intel and forces llvmpipe by default (MIT, credited) | Not tested — a discrete Arc A310 next to another GPU is the cheapest reproduction (see coverage below) |
 | **Intel** (pre-Arc UHD 6xx) | **Split per SKU** — UHD 620 never reaches d3d12 at all (driver ioctl refused, automatic llvmpipe); UHD 630 reported working | Yes | [microsoft/wslg#1394](https://github.com/microsoft/wslg/issues/1394) (opened 2025-11-23, open): UHD 620, driver 31.0.101.2135, WDDM 3.1, `/dev/dxg` present but `dxgkio_is_feature_enabled: Ioctl failed: -22`. Against it, a working report on the same generation — `D3D12 (Intel(R) UHD Graphics 630)`, Mesa 22.3.3 | Not tested |
 | **Qualcomm / ARM64** (Snapdragon X) | Unknown | Expected (llvmpipe builds on ARM64) | None yet | Not tested |
 | **No GPU / headless** | N/A | Yes | Parity rig runs this configuration continuously | Parity rig, every run |
@@ -96,13 +96,20 @@ it under `/lib/modules/$(uname -r)/extra/`, and persisting it via
    `/dev/dxg` is a channel to the host's WDDM driver and cannot be emulated.
 3. **Cloud instances** — hourly Windows VMs with real GPUs (e.g. Azure NV-series
    for NVIDIA, NGads for AMD) can close a vendor gap for the price of an
-   afternoon. **This route does not exist for Intel.** Windows Server is not a
-   WSLg path — [wslg#1253](https://github.com/microsoft/wslg/issues/1253) asked
-   and has gone unanswered since 2024-06-03 — and Microsoft's own
+   afternoon. **No hourly VM reaches Intel.** Windows Server is not a WSLg path
+   — [wslg#1253](https://github.com/microsoft/wslg/issues/1253) asked and has
+   gone unanswered since 2024-06-03 — and Microsoft's own
    [GPU-partitioning support list](https://learn.microsoft.com/windows-server/virtualization/hyper-v/gpu-partitioning)
    (updated 2026-05-05) names no Intel GPU at all; Intel's own Tiber cloud is
-   Linux-only. The Intel gap gets closed with hardware or it does not get
-   closed.
+   Linux-only. What *is* rentable is bare metal: a Hetzner **EX44-class**
+   dedicated server (UHD 770) with **Windows 11 client** self-installed from the
+   rescue system — a verified route as of 2026-08-12, EUR 44/month plus setup,
+   with a residual licensing question and a hard operational rule (run WSL
+   inside an interactive RDP session; a logoff kills it). See the addendum to
+   `docs/research/research-intel-testing.md`. It covers the **Xe-LP /
+   modern-driver tier only**; the Arc iGPU tier
+   ([WSL#12634](https://github.com/microsoft/WSL/issues/12634)) stays owned-
+   hardware and community territory.
 4. **Cheap dedicated hardware** — for a vendor with no cloud path, the smallest
    part that reproduces the failure beats renting nothing. A discrete Arc A310
    (~€100, low-profile ASRock/Sparkle) alongside an NVIDIA card is

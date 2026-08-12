@@ -266,3 +266,162 @@ The two modes need different evidence, and the community-report list in
 - **This document's own reasoning, not reported by anyone:** the A310's
   discrete-vs-integrated caveat (§2.1), the "a laptop is a worse test rig"
   conclusion (§1.3), and the evidence requirements in §4.
+
+---
+
+## Addendum 2026-08-12 evening: the Hetzner rental route, verified
+
+A second sweep the same day went back at §2.3's three unknowns — is the iGPU
+exposed at all, does the Intel driver initialise headless, and what do you
+actually land on — and cleared all three. **The rental route works, and §0's
+"renting is not an alternative at any price" is wrong as written.** What
+survives that sentence is narrower and is stated in §A.5: a rented Hetzner box
+proves the Gen12 Xe-LP tier and says nothing about Arc, which is the tier the
+matrix records as known-broken. §2.3's ranking of the option as last, and its
+grounds for ranking it there, are superseded by everything below.
+
+Live-verified 2026-08-12 unless a line says otherwise. Same warning as the top
+of this page: these are live URLs and open issues, so re-fetch before quoting a
+status.
+
+### A.1 The iGPU is exposed — "disabled by default" is an OS image, not the firmware
+
+First-hand and specific to the product being considered:
+[r/hetzner `16cd0yt`](https://www.reddit.com/r/hetzner/comments/16cd0yt/)
+(2023-09-07) is an EX44 owner with `/dev/dri` present and `i915` bound. Their
+initial `vainfo` hang was a stale kernel and resolved the next day, so read the
+thread to its end — the first post alone looks like a negative result.
+
+The phrase that has been scaring people off — "the iGPU is disabled by default
+in installimage" — is a **blacklist in Hetzner's Linux OS image, not a firmware
+state**. Hetzner publish the un-blacklisting procedure themselves
+([community.hetzner.com/tutorials/howto-enable-igpu/](https://community.hetzner.com/tutorials/howto-enable-igpu/)).
+That makes it a Linux-only concern and **irrelevant to this project**, which
+installs Windows on the metal and never boots their image at all.
+
+Which silicon: `lspci` dumps posted at
+[lowendspirit.com/discussion/6026](https://lowendspirit.com/discussion/6026)
+show **EX44 reporting AlderLake-S GT1** and **EX101 reporting Raptor Lake-S GT1
+(UHD 770)**. Both are the same Gen12 Xe-LP render generation, which is what the
+coverage claim in §A.5 rests on; the naming difference is not a tier
+difference.
+
+BIOS is reachable when it needs to be: a **KVM console is free and requestable**
+([r/hetzner `1k8fj0l`](https://www.reddit.com/r/hetzner/comments/1k8fj0l/),
+2025-04-26), which is what makes §A.3's TPM question a coin-flip rather than a
+blocker.
+
+### A.2 Headless is not the blocker — Windows Session 0 is
+
+The dummy-plug folklore is aimed at the wrong problem. What historically broke
+Intel GPU work on a monitorless Windows box is **Session 0 isolation**, not the
+absent display: Plex forum thread **462413** has hardware acceleration working
+when the process runs in an interactive user session and failing when the same
+work runs as a Windows service, and reports that **a dummy plug does not help**.
+Jellyfin's Intel hardware-acceleration documentation states it directly — "QSV
+and VA-API support headless server on both Windows and Linux… monitor not
+required". The dummy-plug lore traces back to Intel AMT *display capture*, a
+different feature from compute, per the winraid thread on it. On the
+virtualisation side, Microsoft's GPU-PV documentation (updated 2025-07-18)
+treats **render-only adapters as first-class**, which is exactly the shape a
+headless server board presents.
+
+**Operational rule that follows from this, and it is the one thing to get
+right:** run WSL from inside an interactive RDP session. **Disconnecting the
+RDP session preserves it; logging off kills it.** A test run left as a service
+or started after a logoff is testing Session 0, not Intel.
+
+**Unverified, and flagged as inference rather than evidence:** nobody was found
+with a first-hand `/dev/dxg` + working-d3d12 report on a genuinely headless
+Intel Windows box. The conclusion above is assembled from adjacent evidence
+(QSV/VA-API headless, GPU-PV render-only, Session 0 as the real variable), not
+read off a matching report. Also unknown: how the RDP GPU-preemption group
+policy interacts with GPU-PV.
+
+### A.3 Windows 11 client installs — and the NIC is what decides it
+
+Current practice is documented and recent:
+[r/hetzner `1rer7rg`](https://www.reddit.com/r/hetzner/comments/1rer7rg/)
+(2026-02-25) covers installing Windows from the rescue system, including that
+support will plug in a USB ISO if asked. Client Windows specifically is
+**proven on an EX44** at
+[lowendtalk.com/discussion/186001](https://lowendtalk.com/discussion/186001),
+which also carries the fix for the failure mode everyone hits — with CSM fully
+disabled, QEMU needs `-bios /usr/share/ovmf/OVMF.fd` to boot UEFI/GPT. **Secure
+Boot is unsupported by Hetzner; leave it off.**
+
+**The new gotcha, and it flips the default choice from Server to client:** EX
+boxes ship the **Intel I219-V NIC, which Intel blocks on Windows Server** — the
+driver refuses to install, which is why
+[r/hetzner `1kicglz`](https://www.reddit.com/r/hetzner/comments/1kicglz/) is a
+failed Server install and why
+[loopback-kr/Intel-I219-V-for-Windows-Server](https://github.com/loopback-kr/Intel-I219-V-for-Windows-Server)
+exists at all. Windows 11 **client** takes the stock driver and sidesteps the
+whole thing. This is a second, independent reason to go client, on top of
+§3's wslg#1253 — which was re-checked in this sweep and is **still unanswered,
+still the practical no on Windows Server**.
+
+**Order new, not auction.** The auction inventory does not let you pin the
+board, and the NIC and iGPU facts above are EX-line facts.
+
+**TPM is unresolved, and the sources conflict.** The IncusOS install guide says
+to request the KVM console and enable the TPM device (fTPM/PTT) in BIOS; AXYZE
+reports that newer Hetzner BIOSes are locked against exactly that. **Plan on the
+LabConfig registry bypass** and treat a working fTPM as a bonus — the bypass is
+on the critical path in §A.4 either way, so a locked BIOS costs nothing.
+
+### A.4 The recommendation, and what it costs
+
+**EX44** — i5-13500, UHD 770, 64 GB, 2× 512 GB NVMe — **EUR 44/month plus EUR 39
+setup**, FSN1 or HEL1, **ordered new**.
+
+1. Boot the rescue system.
+2. Run QEMU with the OVMF bios flag (§A.3), the Windows 11 ISO attached, and
+   `-vnc :1` reached over an SSH tunnel.
+3. At OOBE, `Shift+F10` → the LabConfig registry keys `BypassTPMCheck` and
+   `BypassSecureBootCheck`.
+4. Install the NIC driver and run Hetzner's static-IP script *before* rebooting.
+5. Reboot onto bare metal, connect over RDP.
+6. Install the Intel DCH driver, then `wsl --install`.
+
+**Effort: 4-8 hours for a first install**, plus 1-3 more if the KVM console is
+booked when you need it. **First month lands around EUR 83.** Activation note:
+**phone activation ended 2025-12-03** — use the Product Activation Portal.
+
+**Licensing residual, unresolved and stated plainly because it does not go
+away:** Hetzner is **not a Microsoft Listed Provider**, so the Authorized
+Outsourcer terms are what apply, and retail Windows 11 client on rented metal is
+**unsettled**. Weighing on the permissive side: Hetzner's own documentation
+permits bringing your own Windows license, and no report was found of Hetzner
+objecting to a client install. Against it: one **unverified** LowEndTalk claim
+that client Windows in datacenters is EULA-forbidden. This is a real residual,
+not a formality — it is the reason this addendum does not simply promote renting
+above buying.
+
+### A.5 Coverage honesty — what a green EX44 run would *not* prove
+
+An EX44 proves **Gen12 Xe-LP (UHD 770) on the current driver branch**:
+`/dev/dxg` present, Mesa d3d12 live, WSLg up, and the headless/RDP question in
+§A.2 answered first-hand. That is a real, currently-missing data point, and it
+is the *modern-driver* counterpart to the legacy-branch UHD story in §1.2.
+
+**It does not reproduce the failure this project actually documents.** The
+most-reported live breakage is entirely the **Xe2 / Arc iGPU tier** —
+[microsoft/WSL#12634](https://github.com/microsoft/WSL/issues/12634), opened
+2025-02-25 and still active as of **2026-08-07**, spanning Meteor, Arrow, Lunar
+and Panther Lake: black `glxgears`, `dxgkio_query_adapter_info Ioctl failed:
+-22`, with the only known workarounds being llvmpipe or a hand-built Mesa `dzn`.
+No rented Hetzner box reaches that silicon. A green EX44 run is "Gen12 Xe-LP is
+fine", not "Intel is fine" — the same trap as §2.1's A310 caveat, arriving from
+the other direction.
+
+Two further limits: this route **cannot prove the hybrid-laptop class** of §1.3
+(a server board has one GPU, which is a virtue for isolating variables and a
+disqualification for that bug), and **QSV inside WSL is unavailable regardless**,
+per Jellyfin — so do not plan any media-transcode check as part of the run.
+
+So the ranking after this sweep: **§2.1's A310 still comes first**, because it is
+the only affordable option aimed at the tier the matrix calls broken. The EX44
+moves from "last, with the most unknowns" to a **verified second instrument that
+answers a different question** — modern-branch Xe-LP and headless behaviour —
+for a recurring fee and an unsettled license.
