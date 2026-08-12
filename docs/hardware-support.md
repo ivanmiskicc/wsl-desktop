@@ -34,7 +34,8 @@ break, and the diagnostics must make a stranger's bug report actionable.
 |---|---|---|---|---|
 | **NVIDIA** (discrete) | Expected working | Yes | An earlier private build of this stack ran the full desktop accelerated on NVIDIA; Hyprland upstream also carries NVIDIA-specific paths worth watching | NVIDIA discrete GPU on real WSLg — pass pending for this repository |
 | **AMD** (iGPU/discrete) | Expected working; unverified | Yes | Competitor (techneut92) reports d3d12 hardware-accelerated on AMD | Parity rig only, on Linux with an AMD Radeon 780M; real WSLg needs Windows on bare metal or a cloud AMD instance — a KVM guest cannot test it |
-| **Intel** (Arc/Xe iGPU) | **Known broken on Arc Xe (Meteor Lake)** — d3d12 renders a black/broken surface; llvmpipe fallback required | Yes | techneut92's installer detects Intel and forces llvmpipe by default (MIT, credited) | Not tested |
+| **Intel** (Arc / Xe iGPU) | **Known broken** — d3d12 renders black *at a full frame rate*; llvmpipe fallback required | Yes | Upstream [microsoft/wslg#1330](https://github.com/microsoft/wslg/issues/1330) (opened 2025-05-10, open): Arc 140T, `glxgears` black at 228-278 FPS, `GL_RENDERER` "D3D12 (Intel(R) Arc(TM) Graphics)", Windows 10.0.26100, WSL 2.4.13.0, Mesa 24.2.8. Same symptom techneut92 reported on Arc Xe (Meteor Lake); his installer detects Intel and forces llvmpipe by default (MIT, credited) | Not tested — a discrete Arc A310 next to another GPU is the cheapest reproduction (see coverage below) |
+| **Intel** (pre-Arc UHD 6xx) | **Split per SKU** — UHD 620 never reaches d3d12 at all (driver ioctl refused, automatic llvmpipe); UHD 630 reported working | Yes | [microsoft/wslg#1394](https://github.com/microsoft/wslg/issues/1394) (opened 2025-11-23, open): UHD 620, driver 31.0.101.2135, WDDM 3.1, `/dev/dxg` present but `dxgkio_is_feature_enabled: Ioctl failed: -22`. Against it, a working report on the same generation — `D3D12 (Intel(R) UHD Graphics 630)`, Mesa 22.3.3 | Not tested |
 | **Qualcomm / ARM64** (Snapdragon X) | Unknown | Expected (llvmpipe builds on ARM64) | None yet | Not tested |
 | **No GPU / headless** | N/A | Yes | Parity rig runs this configuration continuously | Parity rig, every run |
 
@@ -46,11 +47,26 @@ promoted to "verified" without a log from the actual hardware.
 
 | Symptom | Vendor | Cause | Escape |
 |---|---|---|---|
-| Black screen with a visible cursor | Intel Arc Xe | d3d12 surface broken on that driver | `HYPRLAND_FORCE_SOFTWARE=1` (launcher then selects llvmpipe) |
+| Black screen with a visible cursor | Intel Arc / Xe | d3d12 surface broken on that driver — it presents black while the frame rate looks healthy, so nothing in-guest reads as an error ([wslg#1330](https://github.com/microsoft/wslg/issues/1330)) | `HYPRLAND_FORCE_SOFTWARE=1` (launcher then selects llvmpipe) |
+| Session silently on llvmpipe though `/dev/dxg` exists; log carries `dxgkio_is_feature_enabled: Ioctl failed: -22` | Intel UHD 620 | The Windows driver refuses WSL's feature query, so Mesa falls back on its own before we get a say ([wslg#1394](https://github.com/microsoft/wslg/issues/1394)) | None needed — this is the floor working. Do report the driver version: this generation is split per SKU, and UHD 630 works |
+| No GPU detected at all, on a laptop with two of them | Intel iGPU + NVIDIA dGPU | WSLg enumerates neither adapter ([wslg#1396](https://github.com/microsoft/wslg/issues/1396) / [#1399](https://github.com/microsoft/wslg/issues/1399), 2025 Lenovo Yoga Pro 16 with an RTX 5060; [WSL#13295](https://github.com/microsoft/WSL/issues/13295), Core Ultra 7 155H). Broken-OpenGL-on-the-Arc-iGPU variants of the same class: [WSL#11208](https://github.com/microsoft/WSL/issues/11208), [#12634](https://github.com/microsoft/WSL/issues/12634) | None known; the llvmpipe floor carries the session |
+| The **Windows host** display blacks out, or bugchecks in `dxgkrnl.sys` | Intel | `GALLIUM_DRIVER=d3d12` driving Intel through `/dev/dxg` has taken the host down from inside the guest ([WSL#14033](https://github.com/microsoft/WSL/issues/14033)) | Do not force d3d12 on Intel; leave it on the software floor |
 | Skewed / diagonally-sheared image | Any, if the mapping pitch differs from the buffer pitch | Historical stride bug class | Fixed by construction; if it ever reappears, capture `AQ_CURSOR_DIAG=1` output and file it |
 | Cursor invisible or a black square | Any | Cursor buffer without alpha, or wrong pool stride | Fixed (ARGB enforced end-to-end, pitch from the dumb buffer); `cursor { no_hardware_cursors = true }` as a config-level escape |
 | Stale content dragged during resize | Any GPU-rendered path without a fence | Render not finished before the shm copy | `HYPRLAND_IMPLICIT_FINISH=1` |
 | `/dev/dri/card0` missing after `modprobe vgem` | Any | The running WSL kernel may not ship a loadable vgem module | See "vgem availability" below |
+
+**Why Intel's software default is a host-safety position, not a picture-quality
+one.** Everywhere else in this table a broken accelerated path costs you the
+session. On Intel it has cost people the machine: forcing d3d12 through
+`/dev/dxg` on Intel hardware has produced Windows-side display blackouts and
+`dxgkrnl.sys` bugchecks, from inside the guest ([microsoft/WSL#14033](https://github.com/microsoft/WSL/issues/14033)).
+That is the reason the standing advice for Intel is llvmpipe unless you have a
+specific reason otherwise — the same default techneut92's installer applies —
+and it is worth stating plainly because the guest-side symptom (a black window)
+looks far cheaper than the risk actually is. Per guarantee 2 it stays *advice*
+rather than vendor sniffing in our own code; per guarantee 3 it is one flag to
+apply.
 
 ## vgem availability (open question, checked first on every new machine)
 
@@ -80,8 +96,21 @@ it under `/lib/modules/$(uname -r)/extra/`, and persisting it via
    `/dev/dxg` is a channel to the host's WDDM driver and cannot be emulated.
 3. **Cloud instances** — hourly Windows VMs with real GPUs (e.g. Azure NV-series
    for NVIDIA, NGads for AMD) can close a vendor gap for the price of an
-   afternoon.
-4. **Community reports** — the intended long-term mechanism. A report is only
+   afternoon. **This route does not exist for Intel.** Windows Server is not a
+   WSLg path — [wslg#1253](https://github.com/microsoft/wslg/issues/1253) asked
+   and has gone unanswered since 2024-06-03 — and Microsoft's own
+   [GPU-partitioning support list](https://learn.microsoft.com/windows-server/virtualization/hyper-v/gpu-partitioning)
+   (updated 2026-05-05) names no Intel GPU at all; Intel's own Tiber cloud is
+   Linux-only. The Intel gap gets closed with hardware or it does not get
+   closed.
+4. **Cheap dedicated hardware** — for a vendor with no cloud path, the smallest
+   part that reproduces the failure beats renting nothing. A discrete Arc A310
+   (~€100, low-profile ASRock/Sparkle) alongside an NVIDIA card is
+   the cheapest Arc reproduction; multi-GPU coexistence is documented workable
+   on the WSLg wiki's GPU-selection page, worst case a BIOS primary-adapter
+   change. Ranked against the alternatives in
+   `docs/research/research-intel-testing.md`.
+5. **Community reports** — the intended long-term mechanism. A report is only
    useful if it carries the diagnostics, so the issue template asks for:
    GPU vendor + model, Windows GPU driver version, `wsl --version`,
    `uname -r`, `ls /dev/dri`, the launcher's `WSLDESK_DRY_RUN=1` output, and
