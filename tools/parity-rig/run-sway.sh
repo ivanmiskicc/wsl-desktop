@@ -22,12 +22,21 @@ set -euo pipefail
 #                     the scratch home either way.
 #
 # Exit code mirrors `timeout`'s convention: 124 means sway was still running
-# at the timeout ("survived"). 125 is a third, distinct outcome —
-# IDENTITY-LOST: the pid this script was tracking failed its is_our_sway()
-# re-check right before the timeout's TERM would have been sent, so this
-# script refused to signal it and refused to call it SURVIVED either
-# (fix round 1, review-caught: that case used to silently fall through to
-# 124). Anything else is how sway actually died (its own exit status).
+# at the timeout ("survived") — a claim about that ONE instant, proven by
+# an is_our_sway() check made right then, not an ongoing claim about
+# every moment after. 125 is a third, distinct outcome — IDENTITY-LOST:
+# that same check failed on the pid this script was tracking right BEFORE
+# the timeout's TERM would have been sent, so this script refused to
+# signal it and refused to call it SURVIVED either (fix round 1,
+# review-caught: that case used to silently fall through to 124). A later
+# identity-check failure, after TERM was already sent to a verified pid
+# (e.g. it doesn't die within the kill-after grace period, or something
+# else reuses the pid first), does NOT downgrade a 124 to 125 — SURVIVED
+# was already true at the timeout instant and nothing afterward unmakes
+# it; that case is logged (not silent) and the KILL is skipped rather
+# than risking it on an unverified pid (fix round 2, review-caught — see
+# the inline comment at that branch). Anything else is how sway actually
+# died (its own exit status).
 #
 # Socket resolution for follow-up commands (e.g. swaymsg -t get_outputs
 # while this script is still blocked on the run): sway's own IPC socket
@@ -274,14 +283,50 @@ main() {
         sleep 0.2
         kill_waited=$((kill_waited + 1))
       done
-      if kill -0 "${sway_pid}" 2>/dev/null && is_our_sway "${sway_pid}"; then
-        kill -KILL "${sway_pid}" 2>/dev/null || true
+      if kill -0 "${sway_pid}" 2>/dev/null; then
+        if is_our_sway "${sway_pid}"; then
+          kill -KILL "${sway_pid}" 2>/dev/null || true
+        else
+          # Post-TERM identity loss (fix round 2, review-caught): unlike
+          # the pre-TERM case above, this does NOT put SURVIVED in doubt.
+          # We only ever reach this `else` branch (kill -TERM already
+          # sent) after is_our_sway passed at the moment TERM was sent —
+          # the exact instant run_timeout was reached, which is the whole
+          # claim SURVIVED makes. Whatever is alive under this pid now,
+          # ${KILL_AFTER_SECS}s later, either (a) really is still sway and
+          # the identity re-check hit a transient procfs glitch, or (b) is
+          # an unrelated process that reused the pid after the real sway
+          # already exited in response to TERM — in both cases the safe
+          # move is the one every is_our_sway() call in this codebase
+          # makes: refuse the kill on any doubt rather than risk
+          # `kill -KILL` on the wrong process. That safety has a real
+          # cost, logged here rather than hidden: if (a), this pid is left
+          # running past the promised kill-after grace period with no
+          # further cleanup attempt — CLEANUP_SWAY_PID is cleared
+          # unconditionally right after this block, so the emergency-abort
+          # trap has nothing left to act on either. Same "leave it, don't
+          # guess" tradeoff e2e.sh's identical identity-recheck-before-kill
+          # discipline makes for Hyprland.
+          err "post-TERM identity loss: pid=${sway_pid} no longer identity-checks as ${PREFIX}/bin/sway ${KILL_AFTER_SECS}s after TERM (which was verified sent to genuine sway) — skipping KILL, leaving it alone. SURVIVED still stands: proven true before TERM was ever sent, unaffected by what happens after"
+        fi
       fi
       status=124
     fi
   else
-    wait "${sway_pid}" 2>/dev/null
-    status=$?
+    # `wait "${sway_pid}"; status=$?` looks equivalent but isn't under
+    # `set -e`: a plain `wait` for a process that died with a nonzero
+    # status (any real crash) is itself a nonzero-exit simple command, so
+    # `-e` would abort the script right there, before `status=$?` ever
+    # runs — the DIED case below would never log, and CLEANUP_SWAY_PID
+    # would never clear (fix round 2, review-caught). Wrapping it as an
+    # if/else condition (same idiom run-hyprland.sh uses for its own
+    # `timeout` wait) makes it -e-exempt, same as every other status-only
+    # check in this script.
+    if wait "${sway_pid}" 2>/dev/null; then
+      status=0
+    else
+      status=$?
+    fi
   fi
   CLEANUP_SWAY_PID=""
 
