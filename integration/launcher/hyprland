@@ -302,15 +302,22 @@ fix_x11_unix_symlink() {
   log "replaced the ${X11_UNIX} symlink with a real 1777 dir, bind-mounted WSLg's X0 socket back in"
 }
 
-# The path simply doesn't exist yet — nothing of WSLg's to preserve, since
-# nothing can have created a socket inside a directory that isn't there.
+# Either the path is genuinely absent, or something non-directory (a
+# stray file, say) sits there instead — classify_x11_unix() groups both
+# under "missing" since neither has anything of WSLg's to preserve
+# (nothing can have created a socket inside a directory that isn't
+# there, and a non-directory can't contain one either). Detect which of
+# the two it actually is just for accurate messaging.
 fix_x11_unix_missing() {
+  local state_desc="does not exist"
+  [[ -e "${X11_UNIX}" && ! -d "${X11_UNIX}" ]] && state_desc="exists but is not a directory"
+
   if is_dry_run; then
-    announce_action "sudo -n mkdir -m 1777 ${X11_UNIX} (currently absent)"
+    announce_action "sudo -n mkdir -m 1777 ${X11_UNIX} (currently ${state_desc})"
     return 0
   fi
   if ! sudo -n mkdir -m 1777 -- "${X11_UNIX}" 2>/dev/null; then
-    err "${X11_UNIX} does not exist and sudo -n could not create it — XWayland/X11 apps will not work until this is fixed by hand."
+    err "${X11_UNIX} ${state_desc} and sudo -n could not create a real directory there — XWayland/X11 apps will not work until this is fixed by hand."
     print_x11_unix_sudoers_hint
     return 0
   fi
@@ -336,6 +343,23 @@ fix_x11_unix_wrong_perm() {
   log "corrected ${X11_UNIX} from mode ${mode} to 1777."
 }
 
+# list_x11_unix_entries — prints one basename per line for everything
+# currently inside ${X11_UNIX} (nothing if empty/unreadable). Globbing a
+# directory needs only read+execute, never a write, so this is safe to
+# call in the not-writable state too. Used by BOTH the dry-run
+# announcement below and the real fix, so the two can never drift apart:
+# whatever socket(s) WSLg actually left there — X0, and potentially X1+
+# if more than one X server is or was running — all get named and, in
+# the real fix, all get bound back in. Nothing here is X0-specific.
+list_x11_unix_entries() {
+  local entry name
+  for entry in "${X11_UNIX}"/*; do
+    [[ -e "${entry}" ]] || continue # unmatched glob: directory is empty
+    name="$(basename -- "${entry}")"
+    printf '%s\n' "${name}"
+  done
+}
+
 # Ubuntu 26.04+ ships /tmp/.X11-unix as a READ-ONLY mount, not a symlink
 # (also reached for a plain directory that's unwritable for some other
 # reason — see classify_x11_unix's comment). Hyprland's own symlink guard
@@ -346,21 +370,31 @@ fix_x11_unix_wrong_perm() {
 # namespace, so instead of unmounting we bind-mount it ASIDE to preserve
 # whatever WSLg already put there, STACK a fresh writable tmpfs directly
 # on top (this hides, but doesn't disturb, the mount underneath), then
-# bind WSLg's X0 socket back in from the preserved copy.
+# bind EVERY entry we found back in from the preserved copy — not just
+# X0: the whole point of the preserve step is to lose nothing that was
+# there (a second X server's X1, or anything else, is just as real as
+# X0).
 #
 # Technique credit: techneut92/wsl-gnome-rdp-installer (MIT),
 # units/wslg-x11-unix-fix.sh — see
-# docs/research/competitor-audit-techneut92.md item #6. Our own port: we
-# preserve/bind just the X0 socket rather than the whole directory, and
-# clean up our own preservation mount afterward (that mount is ours, made
-# with our own sudo, and unmounting IT is not the same as unmounting
-# WSLg's own read-only mount underneath — the latter is what Ubuntu 26.04
-# won't allow from inside the distro).
+# docs/research/competitor-audit-techneut92.md item #6. Our own port:
+# we bind back each preserved entry individually rather than the whole
+# directory, and clean up our own preservation mount afterward (that
+# mount is ours, made with our own sudo, and unmounting IT is not the
+# same as unmounting WSLg's own read-only mount underneath — the latter
+# is what Ubuntu 26.04 won't allow from inside the distro).
 fix_x11_unix_not_writable() {
   if is_dry_run; then
-    announce_action "sudo -n mount --bind ${X11_UNIX} <preserve-dir> (capture WSLg's existing X11 sockets before stacking a new mount over the path)"
+    announce_action "sudo -n mount --bind ${X11_UNIX} <preserve-dir> (capture WSLg's existing X11 socket(s) before stacking a new mount over the path)"
     announce_action "sudo -n mount -t tmpfs -o mode=1777 tmpfs ${X11_UNIX} (stack a fresh writable dir — the read-only mount underneath can't be unmounted from in here, so it's left in place, just hidden)"
-    announce_action "sudo -n mount --bind <preserve-dir>/X0 ${X11_UNIX}/X0 (bind WSLg's X0 socket back into the new writable dir, if it had one)"
+    local name found_any=0
+    while IFS= read -r name; do
+      found_any=1
+      announce_action "sudo -n mount --bind <preserve-dir>/${name} ${X11_UNIX}/${name} (bind WSLg's ${name} socket back into the new writable dir)"
+    done < <(list_x11_unix_entries)
+    if [[ "${found_any}" -eq 0 ]]; then
+      announce_action "nothing found under ${X11_UNIX} to preserve — the new writable dir is left empty"
+    fi
     return 0
   fi
 
@@ -378,8 +412,15 @@ fix_x11_unix_not_writable() {
     return 0
   fi
 
-  local had_x0=0
-  [[ -e "${preserve_dir}/X0" ]] && had_x0=1
+  # Snapshot every entry now, before the tmpfs stack below replaces what's
+  # visible AT ${X11_UNIX} itself — preserve_dir's bind-mounted view keeps
+  # showing the original content even after that, but this list is what
+  # drives which names we bind back.
+  local -a entries=()
+  local name
+  while IFS= read -r name; do
+    entries+=("${name}")
+  done < <(list_x11_unix_entries)
 
   if ! sudo -n mount -t tmpfs -o mode=1777 tmpfs "${X11_UNIX}" 2>/dev/null; then
     err "could not stack a fresh writable tmpfs over ${X11_UNIX} (sudo -n failed) — XWayland/X11 apps may not work until this is fixed by hand."
@@ -389,15 +430,24 @@ fix_x11_unix_not_writable() {
     return 0
   fi
 
-  if [[ "${had_x0}" -eq 1 ]]; then
-    if ! sudo -n touch -- "${X11_UNIX}/X0" 2>/dev/null || ! sudo -n mount --bind -- "${preserve_dir}/X0" "${X11_UNIX}/X0" 2>/dev/null; then
-      err "stacked a fresh writable tmpfs over ${X11_UNIX} but could not bind WSLg's X0 socket back in — WSLg-side X11 apps (and DISPLAY=:0) may stop working until this is fixed by hand."
-      print_x11_unix_sudoers_hint
-    else
-      log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink — the Ubuntu 26.04+ WSLg layout) and bound WSLg's X0 socket back in."
-    fi
+  if [[ "${#entries[@]}" -eq 0 ]]; then
+    log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink); nothing was found underneath to preserve."
   else
-    log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink); no existing X0 socket was found underneath to preserve."
+    local -a restored=() failed=()
+    for name in "${entries[@]}"; do
+      if sudo -n touch -- "${X11_UNIX}/${name}" 2>/dev/null && sudo -n mount --bind -- "${preserve_dir}/${name}" "${X11_UNIX}/${name}" 2>/dev/null; then
+        restored+=("${name}")
+      else
+        failed+=("${name}")
+      fi
+    done
+    if [[ "${#failed[@]}" -eq 0 ]]; then
+      log "stacked a fresh writable 1777 dir over ${X11_UNIX} (was a read-only mount, not a symlink — the Ubuntu 26.04+ WSLg layout) and bound WSLg's existing socket(s) back in: ${restored[*]}."
+    else
+      err "stacked a fresh writable tmpfs over ${X11_UNIX} but could not bind back: ${failed[*]} — WSLg-side X11 apps using ${failed[*]} (DISPLAY=:0, if X0 is among them) may stop working until this is fixed by hand."
+      print_x11_unix_sudoers_hint
+      [[ "${#restored[@]}" -gt 0 ]] && log "did bind back: ${restored[*]}."
+    fi
   fi
 
   sudo -n umount -- "${preserve_dir}" 2>/dev/null || true

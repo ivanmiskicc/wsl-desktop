@@ -459,6 +459,12 @@ test_x11_unix_wrong_perm() {
 test_x11_unix_not_writable() {
   local target="${SCRATCH_BASE}/x11-not-writable-fixture/x11-unix"
   mkdir -p -- "${target}"
+  # Mock TWO WSLg sockets (X0, plus X1 as if a second X server were also
+  # running) so the preserve-and-rebind logic is exercised for more than
+  # one entry — this is the regression case for the bug fixed in review:
+  # the fix used to hardcode "X0" and silently drop everything else.
+  : >"${target}/X0"
+  : >"${target}/X1"
   # No write bit even for the owner: the closest unprivileged stand-in for
   # a read-only MOUNT — see the section comment above.
   chmod 555 -- "${target}"
@@ -477,10 +483,22 @@ test_x11_unix_not_writable() {
     record FAIL "x11-unix (not writable): announces stacking a writable tmpfs" "stdout=${LAST_STDOUT}"
   fi
 
-  if grep -qF "ACTION sudo -n mount --bind" <<<"${LAST_STDOUT}" && grep -qF "${target}/X0" <<<"${LAST_STDOUT}"; then
-    record PASS "x11-unix (not writable): announces binding X0 back in" "present"
+  if grep -qF "ACTION sudo -n mount --bind <preserve-dir>/X0 ${target}/X0" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (not writable, multi-socket): announces binding X0 back in" "present"
   else
-    record FAIL "x11-unix (not writable): announces binding X0 back in" "stdout=${LAST_STDOUT}"
+    record FAIL "x11-unix (not writable, multi-socket): announces binding X0 back in" "stdout=${LAST_STDOUT}"
+  fi
+
+  if grep -qF "ACTION sudo -n mount --bind <preserve-dir>/X1 ${target}/X1" <<<"${LAST_STDOUT}"; then
+    record PASS "x11-unix (not writable, multi-socket): announces binding X1 back in too" "present"
+  else
+    record FAIL "x11-unix (not writable, multi-socket): announces binding X1 back in too" "stdout=${LAST_STDOUT}"
+  fi
+
+  if grep -qF "nothing found under ${target} to preserve" <<<"${LAST_STDOUT}"; then
+    record FAIL "x11-unix (not writable): does not claim nothing to preserve" "found the empty-case line even though X0/X1 exist: ${LAST_STDOUT}"
+  else
+    record PASS "x11-unix (not writable): does not claim nothing to preserve" "absent, as expected with X0/X1 present"
   fi
 
   chmod 700 -- "${target}" 2>/dev/null || true

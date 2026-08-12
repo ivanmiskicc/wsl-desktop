@@ -396,12 +396,13 @@ software rendering).
 | `/etc/ld.so.conf.d/wsl-desktop.conf` | system, `sudo`-owned | 3 |
 | `/etc/modules-load.d/vgem.conf` | system, `sudo`-owned | 4 |
 | `video` group membership | system account state | 4 |
+| `recipes/wsl-dri-udev` (if installed) | see its own README | 4 |
 | `~/.local/bin/hyprland` | your `PATH` | 5 |
 | `~/.local/share/wsl-desktop/` (4 files) | `WSLDESK_HOME` | 6 |
 | Windows companion (`super-router.ps1` etc.) | Windows-side, see its own doc | 7 |
 | `~/.config/hypr/wsl-keymap.xkb`, `~/.config/hypr/hyprland-wsl.conf`, `~/.config/hypr/wsl-generated.conf` | your Hyprland config dir | 8 |
 | `source = ...` line in your own `hyprland.conf` | your own file (your own edit) | 8 |
-| `recipes/xdg-open-shim`, `recipes/fontconfig`, `recipes/wsl-dri-udev` (if installed) | see their own READMEs | 4, 8 |
+| `recipes/xdg-open-shim`, `recipes/fontconfig` (if installed) | see their own READMEs | 8 |
 
 ```sh
 # 2: build artifacts (only if you're removing the whole checkout)
