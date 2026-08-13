@@ -133,18 +133,37 @@ set -euo pipefail
 # survives the exec and the pid we track is still the compositor's own.
 #
 # ---------------------------------------------------------------------------
-# WHERE KWIN'S OUTPUT GOES, AND WHY A STDERR CAPTURE IS EMPTY WITHOUT A FLAG
+# WHERE KWIN'S OUTPUT GOES: THE LOG STAYS FULL, THE DIAGNOSTICS VANISH
 # ---------------------------------------------------------------------------
 # Qt6 on Fedora sends qCWarning/qCDebug to the SYSTEMD JOURNAL, not to stderr,
-# whenever it thinks stderr has no console. A rig runner that captures stderr
-# therefore records ZERO BYTES while KWin is printing its cause of death.
-# Measured on the H0 rung (task2-evidence/h0-*): with no flag, stderr and
-# stdout were both 0 bytes; the journal held
-# `kwin_wayland[...]: wl_seat isn't supported by the host compositor`.
+# whenever it thinks stderr has no console. QT_FORCE_STDERR_LOGGING=1 is what
+# brings them back, and this script sets it unconditionally.
 #
-# This is the trap-3/trap-20 class one library over: an error-absence check on
-# this log would be vacuously green forever. The escape is
-# QT_FORCE_STDERR_LOGGING=1 (340 bytes on stderr, categorized prefixes intact).
+# THE FAILURE IS NOT AN EMPTY LOG. That is worth stating plainly because an
+# earlier version of this comment claimed exactly that, from a probe that also
+# had no WAYLAND_DEBUG — two variables at once, and the wrong law drawn from it.
+# Measured properly with WAYLAND_DEBUG=1 in BOTH arms, i.e. the configuration
+# this script actually uses (task2-evidence/qt-logging-law.txt):
+#
+#   without the flag : 3976 bytes, 50 lines, ALL of them libwayland wire trace,
+#                      ZERO Qt lines. Cause of death ABSENT. Socket
+#                      announcement ABSENT. Both found in the journal instead.
+#   with the flag    : 4333 bytes, 55 lines — the same 50 wire lines plus the 5
+#                      Qt lines, including both of the above.
+#
+# So libwayland keeps the log looking perfectly healthy while every diagnostic
+# Qt would have printed is missing from it. That is STRICTLY WORSE than an
+# empty log: an empty log is obviously broken, whereas a plausibly-full log
+# missing exactly the lines you would grep for passes a "the log is non-empty"
+# sanity check forever, makes an error-absence grep vacuously green (trap 3 /
+# trap 20, one library over), and silently disables the socket read-back guard
+# further down, which has nothing to read back.
+#
+# THE LAW: never guard on log-non-empty. Guard on the PRESENCE of a line KWin
+# is known to print — which is exactly what setting the flag guarantees, and
+# why the read-back below treats a missing announcement as a named failure
+# rather than as a pass.
+#
 # QT_LOGGING_TO_CONSOLE=1 also works but prints its own deprecation warning
 # telling you to use the other one, so it is not used here.
 #
@@ -625,6 +644,13 @@ main() {
   # mode it had never been asked for. A compositor that remembers state across
   # runs makes every "same host, one variable changed" comparison a lie, and
   # Task 4's cascade proof is exactly that shape, so it depends on this reset.
+  #
+  # TASK 4, READ THIS BEFORE PROVING THE XDG CASCADE: the kwinrc that appears
+  # in this directory is KWIN'S OWN, not ours — it arrives carrying [Desktops],
+  # [Tiling] and [Xwayland] groups nobody in this project wrote. So the cascade
+  # proof must separate OUR cascaded keys from keys KWIN AUTHORED ITSELF:
+  # finding a key in $XDG_CONFIG_HOME/kwinrc proves nothing about the cascade
+  # by itself, and "the file changed" proves even less.
   rm -rf -- "${SCRATCH_HOME}"
   mkdir -p -- "${SCRATCH_HOME}/.config"
 
