@@ -1,0 +1,76 @@
+// wsl-rules — a user-level XKB RULES file, and the piece that makes F13/F14
+// reachable at all. Install it as `evdev` in your own XKB rules directory:
+//
+//     mkdir -p ~/.config/xkb/rules
+//     cp integration/keymap/wsl-rules ~/.config/xkb/rules/evdev
+//
+// The file name must be `evdev` (no extension), because that is the rules set
+// KWin asks libxkbcommon for, and libxkbcommon searches $XDG_CONFIG_HOME/xkb
+// ahead of the system tree.
+//
+// ---------------------------------------------------------------------------
+// IF YOU ALREADY HAVE ~/.config/xkb/rules/evdev: DO NOT COPY OVER IT
+// ---------------------------------------------------------------------------
+//
+// This is the one file this project ships that lands on a path a user may
+// already own, in a namespace that is not ours. Everything else we install
+// goes either into our own directory or under a name only we use. So the rule
+// here is the same one the rest of this family follows — WE NEVER OVERWRITE
+// SOMETHING OF YOURS — and it has to be enforced by you, because a `cp` cannot
+// tell.
+//
+// If the file exists, MERGE instead: copy the two mapping lines at the bottom
+// of this file into yours, keeping YOUR `! include` first. That is all this
+// file adds; there is nothing else in it to lose. If your own file has no
+// `! include %S/evdev` line at all, add one at the top before merging, or your
+// rules will replace the system's rather than extend them.
+//
+// docs/install-wsl-kwin.md carries this as an install step rather than a
+// footnote, and the uninstall inventory lists this path with the same warning:
+// if you merged, delete the two lines, not the file.
+//
+// ---------------------------------------------------------------------------
+// WHY A RULES FILE IS NEEDED AT ALL
+// ---------------------------------------------------------------------------
+//
+// The evdev rules resolve a layout to `pc+<layout>(<variant>)+inet(evdev)`.
+// inet merges AFTER the layout component, so anything the layout says about
+// FK13/FK14 is overwritten — inet gives them XF86Tools and XF86Launch5.
+// Measured: with the override written in the layout component, a compiled
+// keymap reports FK13=XF86Tools and FK14=XF86Launch5, byte-for-byte identical
+// to a plain `us` layout.
+//
+// XKB appends OPTION components LAST, after inet. So the override has to
+// arrive as an option, and an option only exists if a rules file maps its name
+// to a symbols component. That is this file's entire job.
+//
+// The option is then requested by integration/launcher/kwin-wsl, which exports
+// XKB_DEFAULT_OPTIONS=wsl:fkeys — and only when this file and
+// ~/.config/xkb/symbols/wsl are both readable. It goes through the ENVIRONMENT
+// because KWin ignores keyboard options set in kxkbrc entirely: measured with
+// a stock option that needs no file of ours (`caps:swapescape`), under both
+// `Options=` and `X11Options=`, in both cases with no effect at all.
+//
+// ---------------------------------------------------------------------------
+// THE ORDER OF THE TWO DIRECTIVES IS LOAD-BEARING
+// ---------------------------------------------------------------------------
+//
+// `! include` FIRST, then the mapping. Measured both ways on this box: with
+// the mapping placed BEFORE the include, the option silently does nothing and
+// FK13/FK14 go back to XF86Tools/XF86Launch5 — no error, no warning, exit 0.
+// If you edit this file, keep the include first.
+//
+// ---------------------------------------------------------------------------
+// WHAT IT DOES NOT CHANGE
+// ---------------------------------------------------------------------------
+//
+// `%S` is libxkbcommon's own substitution for the SYSTEM rules directory, so
+// the include below pulls in the distribution's evdev rules verbatim and stays
+// current when xkeyboard-config is updated. Every layout, variant and option
+// that worked before still resolves exactly as before; this file only ADDS one
+// option name.
+
+! include %S/evdev
+
+! option                = symbols
+  wsl:fkeys             = +wsl(fkeys)

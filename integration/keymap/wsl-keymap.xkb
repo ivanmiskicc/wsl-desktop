@@ -15,6 +15,17 @@
 // press, Hyprland sees an ordinary working Super/Mod4 modifier. us layout,
 // otherwise unmodified from stock evdev/pc/us.
 //
+// SIBLING FILE, SAME THREE KEYS, DIFFERENT MECHANISMS. integration/keymap/
+// wsl-symbols carries the identical mapping for the KWin family, which cannot
+// load a keymap from a path and resolves a layout NAME through the XKB rules
+// instead. Keep the three keys in sync with it — but note that OVER THERE they
+// cannot all live in one place: FK24 goes in its layout section, while FK13 and
+// FK14 must sit in a separate `fkeys` section reached as an XKB OPTION, because
+// a layout component is merged BEFORE inet(evdev) and inet re-assigns those two
+// keys to XF86Tools/XF86Launch5. Here, in a complete keymap, no such ordering
+// applies and all three sit together. Equivalent result, different road; if you
+// change a keysym here, change it there in whichever section holds that key.
+//
 // Validate: xkbcomp -w0 integration/keymap/wsl-keymap.xkb /tmp/out.xkm
 // (no live X/Wayland display needed for this check). `xkbcomp -w0 -xkb ...`
 // prints the fully expanded keymap, which is how you check that an override

@@ -352,10 +352,21 @@ set -euo pipefail
 # is that such a line does not ship. Set the scale in your own kwinrc if you
 # want one; measuring `--scale` is on the deferred list.
 #
-# WAYLAND_DISPLAY (rewritten to KWin's own socket for the session) and
-# DBUS_SESSION_BUS_ADDRESS (supplied by dbus-run-session) are Wayland's and
-# D-Bus's own names and have no WSLDESK_-prefixed aliases, the same treatment
-# DISPLAY and XAUTHORITY got in family 6.
+# WAYLAND_DISPLAY (rewritten to KWin's own socket for the session),
+# DBUS_SESSION_BUS_ADDRESS (supplied by dbus-run-session) and
+# XKB_DEFAULT_OPTIONS (see below) are Wayland's, D-Bus's and libxkbcommon's own
+# names and have no WSLDESK_-prefixed aliases, the same treatment DISPLAY and
+# XAUTHORITY got in family 6.
+#
+# XKB_DEFAULT_OPTIONS=wsl:fkeys is exported ONLY when both
+# $XDG_CONFIG_HOME/xkb/symbols/wsl and $XDG_CONFIG_HOME/xkb/rules/evdev are
+# readable, and it is APPENDED to any value you already have rather than
+# replacing it. It is an export rather than a config key because KWin ignores
+# keyboard options in kxkbrc entirely — measured with a stock option that needs
+# no file of ours, under both spellings — while honouring the environment. It
+# is what makes F13/F14 (Alt+Tab, Alt+F4) reach the session; without it the
+# Super key still works and those two chords do not. Full reasoning at
+# step2b_export_xkb_options, where the export is made.
 #
 # This launcher sets NO KWIN_*, NO AQ_*, NO HYPRLAND_* and NO WLR_* variable.
 # KWin auto-selects its compositing path from what the host advertises; there
@@ -379,6 +390,7 @@ set -euo pipefail
 #   – (unnumbered)                 step0_refuse_nesting + step0_refuse_self_exec
 #   5 per-run socket name          step5_pick_socket — RUNS EARLY, see below
 #   2 XDG_CONFIG_DIRS prepend      step2_prepend_config_dir
+#   2b XKB_DEFAULT_OPTIONS export step2b_export_xkb_options
 #   3 display mode -> W/H          step3_resolve_geometry
 #   4 window-restore handoff       schedule_window_restore (wsl-common.sh)
 #   6 dbus + kwin_wayland          step6_spawn_kwin
@@ -426,6 +438,15 @@ KWIN_CONFIG_FILE="${KWIN_CONFIG_DIR}/kwinrc"
 # The XDG default when XDG_CONFIG_DIRS is unset (basedir spec). Spelled out
 # rather than implied — see the CONFIG section in the header.
 XDG_CONFIG_DIRS_DEFAULT="/etc/xdg"
+
+# The keymap's two user-tree files and the option name that ties them together.
+# These live in the USER's own XKB directory rather than under WSLDESK_HOME,
+# because libxkbcommon's include path is what has to find them and
+# $XDG_CONFIG_HOME/xkb is the path it searches ahead of the system tree.
+XKB_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xkb"
+XKB_SYMBOLS_FILE="${XKB_USER_DIR}/symbols/wsl"
+XKB_RULES_FILE="${XKB_USER_DIR}/rules/evdev"
+XKB_WSL_OPTION="wsl:fkeys"
 
 # The size asked of KWin when there is nothing to ask for: KWin's own computed
 # default per `kwin_wayland --help`, so the argv says out loud what would have
@@ -755,6 +776,84 @@ step2_prepend_config_dir() {
   local rest="${XDG_CONFIG_DIRS:-${XDG_CONFIG_DIRS_DEFAULT}}"
   set_env XDG_CONFIG_DIRS "${KWIN_CONFIG_DIR}:${rest}"
   log "cascaded config: ${KWIN_CONFIG_DIR} prepended to XDG_CONFIG_DIRS (your own \$XDG_CONFIG_HOME/kwinrc still wins over it, and is never read or written by this launcher)."
+
+  # kwinrc is what GATES the prepend, but kxkbrc is what carries the only
+  # setting the pack actually has. A directory with one and not the other is a
+  # half-finished install that otherwise reports nothing at all: the session
+  # comes up on a stock layout and the Super key is dead, with no message
+  # anywhere. Measured on the rig, which is how this branch came to exist.
+  if [[ ! -r "${KWIN_CONFIG_DIR}/kxkbrc" ]]; then
+    err "cascaded config: ${KWIN_CONFIG_DIR}/kxkbrc is not installed — no keyboard layout is configured, so the Super key (FK24) will not work."
+    err "The rest of the session is unaffected. See docs/install-wsl-kwin.md: kwinrc and kxkbrc install together."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 2b: the keymap option, which only the ENVIRONMENT can deliver
+# ---------------------------------------------------------------------------
+
+# F13 and F14 cannot be delivered by the config pack. KWin ignores keyboard
+# options set in kxkbrc ENTIRELY — measured with a stock option that needs no
+# file of ours (`caps:swapescape`), under both `Options=` and `X11Options=`,
+# with no effect either way — while it honours XKB_DEFAULT_OPTIONS from the
+# environment. So this is the one piece of the keymap that is an export.
+#
+# Same shape as step2_prepend_config_dir above, for the same reason: we set it
+# only when the files it names are actually there, and when they are not we SAY
+# SO rather than exporting an option nothing can resolve. That case is not
+# hypothetical — the two files land in the user's own XKB tree, and the rules
+# file is the one path this project ships that a user may already own (see
+# integration/keymap/wsl-rules' header: merge, never overwrite).
+#
+# Exporting it anyway would be survivable but silent-ish: libxkbcommon prints
+# `Unrecognized RMLVO option "wsl:fkeys" was ignored` and compiles the keymap
+# without it, so the session works and F13/F14 are simply dead. Refusing to
+# export, and saying which file is missing, puts that in front of the person
+# who can fix it.
+step2b_export_xkb_options() {
+  local missing=()
+  [[ -r "${XKB_SYMBOLS_FILE}" ]] || missing+=("${XKB_SYMBOLS_FILE}")
+  [[ -r "${XKB_RULES_FILE}" ]] || missing+=("${XKB_RULES_FILE}")
+
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    err "keymap: not exporting XKB_DEFAULT_OPTIONS=${XKB_WSL_OPTION} — not installed: ${missing[*]}"
+    err "The session still starts and the Super key still works (that half comes from the layout, not this option); what you lose is F13/F14, i.e. the Alt+Tab and Alt+F4 routing. See docs/install-wsl-kwin.md."
+    return 0
+  fi
+
+  # READABLE IS NOT ENOUGH FOR THE RULES FILE, and this is the failure most
+  # likely to actually happen. ~/.config/xkb/rules/evdev is the one path this
+  # project ships that a user may already own, so the install tells them to
+  # MERGE our two lines into their file rather than copy over it — and a merge
+  # that never happened leaves a perfectly readable file with no mapping in it.
+  # Exporting then is survivable but quiet: libxkbcommon prints
+  # `Unrecognized RMLVO option "wsl:fkeys" was ignored` once and carries on, so
+  # the session works and the two keys are simply dead. Measured on the rig.
+  if ! grep -q "${XKB_WSL_OPTION}" "${XKB_RULES_FILE}" 2>/dev/null; then
+    err "keymap: not exporting XKB_DEFAULT_OPTIONS=${XKB_WSL_OPTION} — ${XKB_RULES_FILE} exists but does not map that option."
+    err "That is what a half-finished merge looks like: if the file was already yours, add the two mapping lines from integration/keymap/wsl-rules to it, keeping your own '! include' first. The Super key is unaffected; F13/F14 (Alt+Tab, Alt+F4) stay dead until the mapping is there."
+    return 0
+  fi
+
+  # APPEND, NEVER REPLACE — the same law as the XDG_CONFIG_DIRS prepend. XKB
+  # options are a comma-separated list, and a user who set their own
+  # XKB_DEFAULT_OPTIONS (caps:swapescape, compose keys, whatever) must not lose
+  # it because we wanted one more. Already-present is left alone rather than
+  # duplicated.
+  local existing="${XKB_DEFAULT_OPTIONS:-}"
+  local value="${XKB_WSL_OPTION}"
+  if [[ -n "${existing}" ]]; then
+    case ",${existing}," in
+    *",${XKB_WSL_OPTION},"*)
+      log "keymap: XKB_DEFAULT_OPTIONS already contains ${XKB_WSL_OPTION} — leaving it exactly as it is."
+      return 0
+      ;;
+    esac
+    value="${existing},${XKB_WSL_OPTION}"
+  fi
+
+  set_env XKB_DEFAULT_OPTIONS "${value}"
+  log "keymap: XKB_DEFAULT_OPTIONS=${value} exported — this is what makes F13/F14 (Alt+Tab, Alt+F4) reach the session; KWin ignores the same option set in kxkbrc."
 }
 
 # ---------------------------------------------------------------------------
@@ -1191,6 +1290,7 @@ main() {
   step5_pick_socket
 
   step2_prepend_config_dir
+  step2b_export_xkb_options
   step3_resolve_geometry
   schedule_window_restore "${WINDOW_TITLE_PATTERN}"
   step6_spawn_kwin "${host}"

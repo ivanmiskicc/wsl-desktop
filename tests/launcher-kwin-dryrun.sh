@@ -176,10 +176,21 @@ make_wsldesk_home() {
   FIXTURE_WSLDESK_HOME="${SCRATCH_BASE}/wsldesk-${label}"
   rm -rf -- "${FIXTURE_WSLDESK_HOME}"
   mkdir -p -- "${FIXTURE_WSLDESK_HOME}"
-  if [[ "${mode}" == "with-kwinrc" ]]; then
+  # A COMPLETE pack by default: kwinrc gates the prepend, kxkbrc carries the
+  # only setting the pack has, and the launcher warns when one is there without
+  # the other. Shipping only kwinrc here would fire that warning in every test
+  # and leave it untested by contrast.
+  case "${mode}" in
+  with-kwinrc)
     mkdir -p -- "${FIXTURE_WSLDESK_HOME}/kwin"
     printf '[Windows]\nPlacement=Centered\n' >"${FIXTURE_WSLDESK_HOME}/kwin/kwinrc"
-  fi
+    printf '[Layout]\nLayoutList=wsl\nVariantList=super\n' >"${FIXTURE_WSLDESK_HOME}/kwin/kxkbrc"
+    ;;
+  kwinrc-only)
+    mkdir -p -- "${FIXTURE_WSLDESK_HOME}/kwin"
+    printf '[Windows]\nPlacement=Centered\n' >"${FIXTURE_WSLDESK_HOME}/kwin/kwinrc"
+    ;;
+  esac
 }
 
 LAST_STDOUT=""
@@ -201,6 +212,47 @@ snapshot_dir() {
 # run_launcher <label> [VAR=VAL ...] [-- <launcher args>] — runs the launcher
 # under `env -i` with a minimal PATH, and a fresh scratch HOME, XDG_RUNTIME_DIR
 # and WSLDESK_HOME unique to <label>. Captures stdout/stderr/exit.
+# make_xkb_home <label> <both|symbols-only|rules-only|none> — the USER-TREE half
+# of the keymap. ALWAYS pair it with an explicit make_wsldesk_home for the same
+# label: FIXTURE_WSLDESK_HOME is a global that SURVIVES between tests, so a test
+# that does not set it inherits whatever the previous one left and its result
+# depends on test order. That is not hypothetical — the export-count assertion
+# below read 2 instead of 3 the first time, because these tests had inherited a
+# deliberately kwinrc-less fixture from the test before them.
+#
+# Planted in the scratch HOME that run_launcher will use for the same label. The launcher resolves these from $XDG_CONFIG_HOME/xkb, and this
+# suite runs with `env -i` and no XDG_CONFIG_HOME, so they land under
+# $HOME/.config/xkb — which is exactly the path a real install uses.
+#
+# Both files must be readable for the export; the partial cases are not
+# theoretical, because the rules file is the one path this project ships that a
+# user may already own and must merge by hand instead of copying.
+make_xkb_home() {
+  local label="$1" mode="$2"
+  local home="${SCRATCH_BASE}/${label}-home"
+  rm -rf -- "${home}/.config/xkb"
+  mkdir -p -- "${home}/.config/xkb/symbols" "${home}/.config/xkb/rules"
+  case "${mode}" in
+  both | symbols-only)
+    printf 'default partial\nxkb_symbols "super" { include "us(basic)" };\n' \
+      >"${home}/.config/xkb/symbols/wsl"
+    ;;
+  esac
+  case "${mode}" in
+  both | rules-only)
+    printf '! include %%S/evdev\n\n! option = symbols\n  wsl:fkeys = +wsl(fkeys)\n' \
+      >"${home}/.config/xkb/rules/evdev"
+    ;;
+  rules-unmapped)
+    # Readable, valid, and WITHOUT our mapping — what a user who already owned
+    # this file and never merged our two lines actually has.
+    printf '! include %%S/evdev\n' >"${home}/.config/xkb/rules/evdev"
+    printf 'default partial\nxkb_symbols "super" { include "us(basic)" };\n' \
+      >"${home}/.config/xkb/symbols/wsl"
+    ;;
+  esac
+}
+
 run_launcher() {
   local label="$1"
   shift
@@ -571,13 +623,18 @@ test_normal_run() {
     record FAIL "normal: the queried host mode becomes --width/--height, with the refresh rate dropped" "line=${line}"
   fi
 
-  # Exactly two exports, and both are somebody else's own variable name.
+  # THE PERMITTED EXPORT SET, and it is CONDITIONAL — which is why the count is
+  # stated with its condition rather than as a bare number. This case runs with
+  # no keymap installed in the scratch HOME, so the third export
+  # (XKB_DEFAULT_OPTIONS) is correctly absent; the both-files-installed case in
+  # section 4b asserts the 3-export shape. A bare "exactly 2" that happened to
+  # pass because a fixture was missing would be a number nobody could act on.
   local export_count
   export_count="$(grep -c '^EXPORT ' <<<"${LAST_STDOUT}")"
   if [[ "${export_count}" -eq 2 ]]; then
-    record PASS "normal: exactly 2 EXPORT lines" "count=${export_count}"
+    record PASS "normal: exactly 2 EXPORT lines when the keymap is NOT installed" "count=${export_count} (WAYLAND_DISPLAY and XDG_CONFIG_DIRS; XKB_DEFAULT_OPTIONS needs its two user-tree files)"
   else
-    record FAIL "normal: exactly 2 EXPORT lines" "count=${export_count}, stdout=${LAST_STDOUT}"
+    record FAIL "normal: exactly 2 EXPORT lines when the keymap is NOT installed" "count=${export_count}, stdout=${LAST_STDOUT}"
   fi
   if grep -qxF "EXPORT WAYLAND_DISPLAY=${sock}" <<<"${LAST_STDOUT}"; then
     record PASS "normal: EXPORT WAYLAND_DISPLAY=<KWin's own socket>" "the session sees ${sock}, not the host's wayland-0"
@@ -721,7 +778,182 @@ test_config_dirs_default_when_unset() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 4b. THE KEYMAP OPTION EXPORT, both branches
+# ---------------------------------------------------------------------------
+#
+# XKB_DEFAULT_OPTIONS is the one piece of the keymap that cannot be a config
+# key: KWin ignores keyboard options in kxkbrc entirely (measured with a stock
+# option that needs no file of ours, under both `Options=` and `X11Options=`),
+# and honours the environment instead. Its failure mode is quiet — an
+# unresolvable option makes libxkbcommon print one line and carry on with the
+# keymap, so F13/F14 just do not work — which is why BOTH branches are asserted
+# here rather than only the happy one.
+test_xkb_option_exported_when_both_files_installed() {
+  make_wsldesk_home "xkb-both"
+  make_xkb_home "xkb-both" both
+  run_launcher "xkb-both" WAYLAND_DISPLAY=wayland-0
+
+  if grep -qxF "EXPORT XKB_DEFAULT_OPTIONS=wsl:fkeys" <<<"${LAST_STDOUT}"; then
+    record PASS "keymap: XKB_DEFAULT_OPTIONS=wsl:fkeys exported when both user-tree files are readable" "exact EXPORT line matched"
+  else
+    record FAIL "keymap: XKB_DEFAULT_OPTIONS=wsl:fkeys exported when both user-tree files are readable" "stdout=${LAST_STDOUT}"
+  fi
+  if grep -q 'Alt+Tab' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: the launcher says what the export is FOR" "stderr names the Alt+Tab/Alt+F4 routing the option delivers"
+  else
+    record FAIL "keymap: the launcher says what the export is FOR" "stderr=${LAST_STDERR}"
+  fi
+  # The OTHER half of the permitted-set assertion: with the keymap installed the
+  # set grows to exactly three, and to no more than three.
+  local n
+  n="$(grep -c '^EXPORT ' <<<"${LAST_STDOUT}")"
+  if [[ "${n}" -eq 3 ]]; then
+    record PASS "keymap: the permitted export set grows to exactly 3 when the keymap IS installed" "count=${n} — WAYLAND_DISPLAY, XDG_CONFIG_DIRS, XKB_DEFAULT_OPTIONS, and nothing else"
+  else
+    record FAIL "keymap: the permitted export set grows to exactly 3 when the keymap IS installed" "count=${n}, stdout=${LAST_STDOUT}"
+  fi
+  if grep -qE '^EXPORT (KWIN_|AQ_|HYPRLAND_|WLR_)' <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: the keymap branch leaks none of the four forbidden namespaces" "found: $(grep -E '^EXPORT (KWIN_|AQ_|HYPRLAND_|WLR_)' <<<"${LAST_STDOUT}")"
+  else
+    record PASS "keymap: the keymap branch leaks none of the four forbidden namespaces" "the added export is libxkbcommon's own name, not a compositor selector"
+  fi
+}
+
+test_xkb_option_absent_when_nothing_installed() {
+  make_wsldesk_home "xkb-none"
+  make_xkb_home "xkb-none" none
+  run_launcher "xkb-none" WAYLAND_DISPLAY=wayland-0
+
+  if grep -q '^EXPORT XKB_DEFAULT_OPTIONS' <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: no export when neither user-tree file is installed" "an option nothing can resolve was exported anyway: ${LAST_STDOUT}"
+  else
+    record PASS "keymap: no export when neither user-tree file is installed" "no EXPORT XKB_DEFAULT_OPTIONS line"
+  fi
+  if grep -q 'not exporting XKB_DEFAULT_OPTIONS' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: the launcher SAYS SO instead of exporting silently" "stderr explains what is missing"
+  else
+    record FAIL "keymap: the launcher SAYS SO instead of exporting silently" "stderr=${LAST_STDERR}"
+  fi
+  if grep -q 'symbols/wsl' <<<"${LAST_STDERR}" && grep -q 'rules/evdev' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: the message NAMES both missing files" "a user can act on it without reading the source"
+  else
+    record FAIL "keymap: the message NAMES both missing files" "stderr=${LAST_STDERR}"
+  fi
+  if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    record PASS "keymap: a missing keymap is not an error" "exit=0 — the Super key half and the session both still work"
+  else
+    record FAIL "keymap: a missing keymap is not an error" "exit=${LAST_EXIT}"
+  fi
+}
+
+test_xkb_option_absent_when_only_half_installed() {
+  # The rules file is the half most likely to be missing: it lands on a path a
+  # user may already own, so the install tells them to MERGE rather than copy,
+  # and a merge that never happened looks exactly like this.
+  make_wsldesk_home "xkb-half"
+  make_xkb_home "xkb-half" symbols-only
+  run_launcher "xkb-half" WAYLAND_DISPLAY=wayland-0
+  if grep -q '^EXPORT XKB_DEFAULT_OPTIONS' <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: no export when only the symbols component is installed" "the option would not resolve: ${LAST_STDOUT}"
+  else
+    record PASS "keymap: no export when only the symbols component is installed" "no EXPORT line; the rules file is what maps the option name"
+  fi
+  if grep -q 'rules/evdev' <<<"${LAST_STDERR}" && ! grep -q 'symbols/wsl' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: the message names ONLY the file that is actually missing" "rules/evdev named, symbols/wsl not — a message that lists both would send the user to fix a file that is fine"
+  else
+    record FAIL "keymap: the message names ONLY the file that is actually missing" "stderr=${LAST_STDERR}"
+  fi
+}
+
+test_xkb_option_appends_and_never_replaces() {
+  # Same law as the XDG_CONFIG_DIRS prepend: a user who set their own XKB
+  # options must not lose them because we wanted one more.
+  make_wsldesk_home "xkb-append"
+  make_xkb_home "xkb-append" both
+  run_launcher "xkb-append" WAYLAND_DISPLAY=wayland-0 XKB_DEFAULT_OPTIONS=caps:swapescape
+
+  if grep -qxF "EXPORT XKB_DEFAULT_OPTIONS=caps:swapescape,wsl:fkeys" <<<"${LAST_STDOUT}"; then
+    record PASS "keymap: an existing XKB_DEFAULT_OPTIONS is kept and ours is APPENDED" "caps:swapescape,wsl:fkeys — their value first, ours after it"
+  else
+    record FAIL "keymap: an existing XKB_DEFAULT_OPTIONS is kept and ours is APPENDED" "stdout=${LAST_STDOUT}"
+  fi
+  if grep -qxF "EXPORT XKB_DEFAULT_OPTIONS=wsl:fkeys" <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: never REPLACES an existing XKB_DEFAULT_OPTIONS" "the user's own option was dropped: ${LAST_STDOUT}"
+  else
+    record PASS "keymap: never REPLACES an existing XKB_DEFAULT_OPTIONS" "the exported value is not ours alone"
+  fi
+}
+
+test_xkb_option_not_duplicated() {
+  make_wsldesk_home "xkb-dup"
+  make_xkb_home "xkb-dup" both
+  run_launcher "xkb-dup" WAYLAND_DISPLAY=wayland-0 XKB_DEFAULT_OPTIONS=wsl:fkeys
+
+  if grep -q '^EXPORT XKB_DEFAULT_OPTIONS' <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: an already-present option is left exactly as it is" "re-exported instead of left alone: ${LAST_STDOUT}"
+  else
+    record PASS "keymap: an already-present option is left exactly as it is" "no EXPORT line — the value already carried wsl:fkeys"
+  fi
+  if grep -q 'already contains' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: and it says why it did nothing" "stderr explains rather than staying silent"
+  else
+    record FAIL "keymap: and it says why it did nothing" "stderr=${LAST_STDERR}"
+  fi
+}
+
+test_xkb_option_absent_when_rules_file_has_no_mapping() {
+  # THE MERGE-NEVER-HAPPENED CASE, and the likeliest real failure: the rules
+  # file is the one path this project ships that a user may already own, so the
+  # install says MERGE rather than copy. Readability cannot see a missing
+  # merge; only the content can.
+  make_wsldesk_home "xkb-unmapped"
+  make_xkb_home "xkb-unmapped" rules-unmapped
+  run_launcher "xkb-unmapped" WAYLAND_DISPLAY=wayland-0
+
+  if grep -q '^EXPORT XKB_DEFAULT_OPTIONS' <<<"${LAST_STDOUT}"; then
+    record FAIL "keymap: no export when the rules file exists but maps nothing" "libxkbcommon would answer 'Unrecognized RMLVO option' once and carry on, and the keys would be quietly dead: ${LAST_STDOUT}"
+  else
+    record PASS "keymap: no export when the rules file exists but maps nothing" "readable is not enough — the mapping has to be in it"
+  fi
+  if grep -q 'does not map that option' <<<"${LAST_STDERR}"; then
+    record PASS "keymap: the half-finished merge is named as such" "stderr tells the user to add the mapping lines to their own file"
+  else
+    record FAIL "keymap: the half-finished merge is named as such" "stderr=${LAST_STDERR}"
+  fi
+  if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    record PASS "keymap: a half-finished merge is not an error" "exit=0 — the Super key half is unaffected"
+  else
+    record FAIL "keymap: a half-finished merge is not an error" "exit=${LAST_EXIT}"
+  fi
+}
+
+test_warns_when_kxkbrc_missing_from_an_installed_pack() {
+  # kwinrc GATES the prepend; kxkbrc carries the only setting the pack has. One
+  # without the other is a half-install whose whole symptom is a dead Super key
+  # and, before this branch existed, no message at all.
+  make_wsldesk_home "kx-missing" "kwinrc-only"
+  run_launcher "kx-missing" WAYLAND_DISPLAY=wayland-0
+
+  if grep -q 'kxkbrc is not installed' <<<"${LAST_STDERR}"; then
+    record PASS "config: a pack with kwinrc but no kxkbrc is reported" "stderr says the Super key will not work rather than leaving it to be discovered"
+  else
+    record FAIL "config: a pack with kwinrc but no kxkbrc is reported" "stderr=${LAST_STDERR}"
+  fi
+  if grep -q '^EXPORT XDG_CONFIG_DIRS' <<<"${LAST_STDOUT}"; then
+    record PASS "config: the directory is still prepended — kwinrc is what gates that" "a missing kxkbrc does not switch the cascade off"
+  else
+    record FAIL "config: the directory is still prepended — kwinrc is what gates that" "stdout=${LAST_STDOUT}"
+  fi
+  if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    record PASS "config: a missing kxkbrc is not an error" "exit=0"
+  else
+    record FAIL "config: a missing kxkbrc is not an error" "exit=${LAST_EXIT}"
+  fi
+}
+
 test_config_dirs_absent_when_kwinrc_not_installed() {
+
   make_wsldesk_home "cfg-none" "no-kwinrc"
   run_launcher "cfg-none" WAYLAND_DISPLAY=wayland-0
 
@@ -1253,6 +1485,13 @@ main() {
   test_config_dirs_prepends_not_replaces
   test_config_dirs_default_when_unset
   test_config_dirs_absent_when_kwinrc_not_installed
+  test_xkb_option_exported_when_both_files_installed
+  test_xkb_option_absent_when_nothing_installed
+  test_xkb_option_absent_when_only_half_installed
+  test_xkb_option_appends_and_never_replaces
+  test_xkb_option_not_duplicated
+  test_xkb_option_absent_when_rules_file_has_no_mapping
+  test_warns_when_kxkbrc_missing_from_an_installed_pack
   test_never_touches_the_users_own_kwinrc
 
   test_geometry_override
