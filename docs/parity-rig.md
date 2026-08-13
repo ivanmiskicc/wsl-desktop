@@ -134,9 +134,21 @@ error — it orphans the previous server on a socket no client can reach by name
 (`docs/traps.md` #18). Every run this project has made recorded X0 at
 `inode=79 mtime=1786516057`, unchanged.
 
-The same law is why nothing in this family lets `-displayfd` choose a display
-number, and why the launcher scans `/proc/net/unix` for abstract sockets
-instead of trusting lock files.
+The same law is why the *shipped launcher* never lets `-displayfd` choose a
+display number: it scans `/proc/net/unix` for abstract sockets instead of
+trusting lock files, passes `:<N>` explicitly, and keeps `-displayfd` as the
+readiness barrier alone.
+
+The rig deliberately keeps the other shape, and it is worth naming rather than
+leaving as an inconsistency. `run-xwayland.sh` and the two control servers
+`e2e-x11shim.sh` starts itself pass `-displayfd` with **no** explicit number,
+because taking a display by bind attempt is the mechanism this family had to
+reproduce in order to document it — trap #18 came out of a run where the
+runner's own server held `:1` beside the host compositor's rootless one. What
+bounds that here is not the number but the `X0` law above (a changed `X0`
+exits `126` and overrides the run's outcome), plus a post-start ownership
+assertion on the suite side: each control server checks that the socket it
+landed on is held by the pid it forked and by nobody else.
 
 Every process this rig starts is pidfile-anchored — `rig.sh` never uses
 `pgrep`/`pkill` by name (trap 5 in `docs/traps.md`: name/cmdline matching

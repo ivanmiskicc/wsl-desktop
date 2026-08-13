@@ -411,8 +411,15 @@ this family deliberately does not ship a second copy. Confirm what the server
 actually has:
 
 ```sh
-xkbcomp -xkb :1 - | grep -cE 'key[[:space:]]+<FK24>.*Super_L'
+# from inside the session the launcher started, where $DISPLAY is its server
+xkbcomp -xkb "$DISPLAY" - | grep -cE 'key[[:space:]]+<FK24>.*Super_L'
 ```
+
+Run it in the session the launcher started, not in the shell you started the
+launcher *from*: `$DISPLAY` there is still your Wayland session's own rootless
+Xwayland, which is a different server with a different keymap. The number is
+whatever the launcher took — it is printed on the `EXPORT DISPLAY=` line and it
+is rarely `:1` if something else already holds that number.
 
 That is the launcher's own probe, and the pattern matters: a bare `grep FK24`
 answers 2 on a server that has no such mapping at all, because `<FK24> = 202;`
@@ -484,7 +491,7 @@ the Windows companion is what to check first.
 | `WSLDESK_HOME` (`.ps1` helpers + `winmode` wrapper) | Shared directory, and **not used by this launcher at all** — it is here only because `wsl-common.sh` is |
 | Launcher | Separate: `~/.local/bin/xwayland-wsl` |
 | Config snippet | Separate: `~/.config/hypr/x11shim-wsl.conf`, a second `source =` line beside the Hyprland adapter's |
-| `vgem`, `video` group, `/tmp/.X11-unix` convergence | Inherited from the Hyprland adapter — its launcher has already run by the time this one starts, and this one only ever *reads* `/tmp/.X11-unix` |
+| `vgem`, `video` group, `/tmp/.X11-unix` convergence | Inherited from the Hyprland adapter — its launcher has already run by the time this one starts, and this one converges nothing: it *reads* `/tmp/.X11-unix` to find a free display number, its X server binds one socket there, and on exit it unlinks that one socket if the server left it behind (never anybody else's — see the Uninstall table) |
 | Windows window restore / `winmode` / display-mode query | Inherited: there is still exactly one WSLg host window, because our X server is a Hyprland client and not a second WSLg-presented window |
 
 ## Uninstall (everything from this doc)

@@ -1,8 +1,8 @@
 # wsl-desktop
 
-Real Wayland compositors inside WSL2 — no VM, no nested window. Three compositor families: Hyprland with tiling, blur and animations, sway (the wlroots family) running stock and unpatched, and a whole X11 world in a rootful Xwayland nested inside the Hyprland session — fullscreen over the taskbar, sharing one clipboard, one filesystem, one keyboard with Windows.
+Real Wayland compositors inside WSL2 — no VM, no nested window. Three families: Hyprland with tiling, blur and animations, sway (the wlroots family) running stock and unpatched, and a whole X11 world in a rootful Xwayland nested inside the Hyprland session, shipping no compositor of its own — fullscreen over the taskbar, sharing one clipboard, one filesystem, one keyboard with Windows.
 
-## Compositor families
+## The three families
 
 | Family | What it ships | Rendering | Compositor patches | Rig result | Next |
 |---|---|---|---|---|---|

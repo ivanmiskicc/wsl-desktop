@@ -93,7 +93,9 @@ binary inside the compositor family 1 already builds.
   of `refuse_self_exec` to `integration/launcher/wsl-common.sh`;
   `integration/config/x11shim-wsl.conf` (the Hyprland snippet the user includes
   deliberately — one active line);
-  `tests/launcher-x11shim-dryrun.sh` (93 checks, 8 mutations);
+  `tests/launcher-x11shim-dryrun.sh` (93 checks; mutation-tested 8 ways during
+  development — the mutation transcripts are workspace evidence, not part of
+  the shipped suite);
   `tools/parity-rig/run-xwayland.sh` (the nested-stack rig runner);
   `tools/parity-rig/e2e-x11shim.sh` (the standing suite); and
   `docs/install-wsl-x11.md` (the walkthrough). No patches, no `sources.lock`,
