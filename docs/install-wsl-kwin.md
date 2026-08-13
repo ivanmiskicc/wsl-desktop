@@ -57,7 +57,10 @@ boundary, including the three the launcher creates and removes at runtime — is
 inventoried in [Uninstall](#uninstall-everything-from-this-doc) at the end,
 with the rows shared with the other adapters marked as such, and with the files
 **KWin itself writes** listed separately as what they are: not ours, and not
-ours to delete. Nothing here starts anything automatically at login.
+ours to delete. Nothing here starts anything automatically at login. And once
+it is running, [§11 Daily driving: the five keys](#11-daily-driving-the-five-keys)
+is the cheatsheet — read it first if you already know this project's keys from
+another family, because this is the one family where they work differently.
 
 ## 1. Get KWin
 
@@ -568,7 +571,12 @@ config we ship carries these five binds. This family ships **no binds at all**
 keys *arrive* correctly and nothing acts on them until you say what should.
 That is position #4 applied literally plus this family's own rule that a line
 nobody has watched take effect does not ship, and it is why the table above
-says "you bind it" rather than naming a file of ours.
+says "you bind it" rather than naming a file of ours — and a cascaded bind of
+ours could not have worked anyway: KWin writes your `~/.config/kglobalshortcutsrc`
+**in full on its first run** (measured across four fresh HOMEs —
+`.superpowers/sdd/2026-08-13-kwin-adapter-v1/task6-evidence/kwin-authored-files.txt`,
+a gitignored workspace capture), and your file outranks our directory in the
+cascade, so any default of ours would be shadowed the moment KWin starts.
 
 **Alt+Tab and Alt+F4.** KWin's own defaults for these actions are the physical
 chords `Alt+Tab` and `Alt+F4`, which never arrive: the router swallows both on
