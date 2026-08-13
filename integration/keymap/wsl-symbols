@@ -59,7 +59,8 @@ xkb_symbols "super" {
 };
 
 // ---------------------------------------------------------------------------
-// F13 AND F14: NOT DELIVERABLE IN THIS FAMILY BY ANY ROUTE MEASURED SO FAR
+// F13 AND F14: NOT DELIVERABLE THROUGH THE CONFIG FILES.
+// ONE ROUTE IS MEASURED WORKING AND IS NOT SHIPPED YET — read to the end.
 // ---------------------------------------------------------------------------
 //
 // F13 and F14 are the other two keys integration/windows/super-router.ps1
@@ -92,11 +93,26 @@ xkb_symbols "super" {
 //   3. MAPPING THE LAYOUT ITSELF in a user rules file, in both directive
 //      orders: also inert.
 //
-// UNTESTED LEAD, recorded so it is not re-derived from scratch: libkwin.so.6
-// contains the literals XKB_DEFAULT_RULES / MODEL / LAYOUT / VARIANT /
-// OPTIONS. If KWin honours the environment where it ignores the config file,
-// XKB_DEFAULT_OPTIONS set by the launcher would be a route. Nobody has run it.
-// The plan's deferred list also carries a KWin patch adding a raw
-// keymap-file-path config key "only if Task 4 proves the user-level XKB path
-// and the Options route both fail" — the Options half of that condition is now
-// met, with the user-level path itself working for FK24.
+//   4. A LAUNCHER-SET XKB_DEFAULT_OPTIONS: **THIS ONE WORKS.** Measured on the
+//      rig with all three keys read out of the keymap KWin actually served —
+//      FK13=F13, FK24=Super_L, FK14=F14 — and with the stock discriminator
+//      firing first (`XKB_DEFAULT_OPTIONS=caps:swapescape` moves CAPS from
+//      Caps_Lock to Escape, both with our kxkbrc installed and without it). So
+//      KWin honours the ENVIRONMENT exactly where it ignores the config file.
+//
+// WHY THE KEYS STILL DO NOT WORK TODAY, then: shipping route 4 means the
+// LAUNCHER exporting a variable, which changes its export set — a different
+// kind of change from a config file, and it is being routed as its own commit
+// with its own review rather than smuggled in beside a keymap fix. Until that
+// lands, this family is Super-only. When it lands it needs three things
+// together: this file gaining an `fkeys` symbols section, a user rules file
+// mapping `wsl:fkeys` to it (with `! include %S/evdev` FIRST — the order is
+// load-bearing and silent), and the launcher exporting the variable. Do not
+// add the first without the other two; an inert section in a shipped file is
+// the exact defect this whole section exists to record.
+//
+// The plan's deferred list carries a KWin patch adding a raw keymap-file-path
+// config key "only if Task 4 proves the user-level XKB path and the Options
+// route both fail". The CONFIG-FILE options route did fail — but route 4 makes
+// the patch unnecessary, so that deferred item should be dropped rather than
+// budgeted.
