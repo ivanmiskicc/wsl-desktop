@@ -17,11 +17,14 @@
 # WHAT THIS IS FOR
 # ---------------------------------------------------------------------------
 #
-# THE SUPER KEY ONLY. This file wires up Super, and nothing wires up F13/F14 in
-# this family — integration/keymap/wsl-symbols' bottom section carries the three
-# routes that were measured and the one that is still untested. If you came here
-# expecting the Alt+Tab / Alt+F4 routing the other three adapters have, read that
-# section: it does not work under KWin today, and the reason is not this file.
+# THIS FILE WIRES UP THE SUPER KEY. F13/F14 — the Alt+Tab and Alt+F4 routing the
+# other three adapters have — DO work in this family, but they do not come from
+# here: KWin ignores keyboard options set in kxkbrc entirely, so they arrive
+# through an XKB option that integration/keymap/wsl-rules defines and the
+# launcher exports. integration/keymap/wsl-symbols' bottom section is the map of
+# all three pieces and of the three routes that were measured dead on the way to
+# the one that works. If your Super key works and Alt+Tab does not, that file is
+# where to look, not this one.
 #
 # WSLg's RDP client (msrdc.exe) swallows the physical Super/Windows key before
 # any compositor on this side ever sees a scancode for it.

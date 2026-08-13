@@ -829,7 +829,13 @@ step2b_export_xkb_options() {
   # Exporting then is survivable but quiet: libxkbcommon prints
   # `Unrecognized RMLVO option "wsl:fkeys" was ignored` once and carries on, so
   # the session works and the two keys are simply dead. Measured on the rig.
-  if ! grep -q "${XKB_WSL_OPTION}" "${XKB_RULES_FILE}" 2>/dev/null; then
+  # ANCHORED TO THE MAPPING LINE, not a bare substring search. `wsl:fkeys`
+  # appears in integration/keymap/wsl-rules' own header prose, so a bare grep
+  # would call a file "mapped" on the strength of a comment about mapping — and
+  # a user who pasted our documentation into their own rules file without the
+  # two directive lines would sail straight past this guard into the silent
+  # failure it exists to catch.
+  if ! grep -qE "^[[:space:]]*${XKB_WSL_OPTION}[[:space:]]*=" "${XKB_RULES_FILE}" 2>/dev/null; then
     err "keymap: not exporting XKB_DEFAULT_OPTIONS=${XKB_WSL_OPTION} — ${XKB_RULES_FILE} exists but does not map that option."
     err "That is what a half-finished merge looks like: if the file was already yours, add the two mapping lines from integration/keymap/wsl-rules to it, keeping your own '! include' first. The Super key is unaffected; F13/F14 (Alt+Tab, Alt+F4) stay dead until the mapping is there."
     return 0
