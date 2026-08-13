@@ -1,0 +1,52 @@
+// wsl-symbols — the wsl-desktop project's XKB mapping, as a SYMBOLS COMPONENT
+// for a user-level include path. Install it under the name `wsl`:
+//
+//     mkdir -p ~/.config/xkb/symbols
+//     cp integration/keymap/wsl-symbols ~/.config/xkb/symbols/wsl
+//
+// The file name is what the layout is called, so it must be installed as
+// `wsl` (no extension) for integration/config/kwin/kxkbrc's `LayoutList=wsl`
+// to resolve. libxkbcommon 1.8.1 searches $XDG_CONFIG_HOME/xkb ahead of the
+// system tree, so this needs no root and touches nothing under
+// /usr/share/X11/xkb.
+//
+// WHY THIS EXISTS ALONGSIDE integration/keymap/wsl-keymap.xkb. They carry the
+// same three key overrides for the same reason, in two formats that are not
+// interchangeable. wsl-keymap.xkb is a COMPLETE keymap (`xkb_keymap { ... }`)
+// because Hyprland's `input:kb_file` and sway's `xkb_file` load a whole keymap
+// from a path. KWin has no such setting; it takes a layout NAME and resolves it
+// through the ordinary rules, which needs a partial symbols component like this
+// one. Keep the two in sync: if the key list below changes, change it there.
+//
+// Validate: xkbcomp -w0 -I$HOME/.config/xkb <a keymap including this> out.xkm
+// (never to /dev/null — xkbcomp refuses that target). Measured on this project's
+// rig at 12236 bytes compiled, and confirmed to reach a running kwin_wayland:
+// see integration/config/kwin/kxkbrc's header for the end-to-end evidence.
+
+default partial alphanumeric_keys modifier_keys
+xkb_symbols "super" {
+    // A complete, ordinary US layout is the base, so `wsl` is a layout someone
+    // can actually type on rather than a fragment. This mirrors
+    // wsl-keymap.xkb's `include "pc+us+inet(evdev)"`; the rules add `pc` and
+    // `inet(evdev)` around this component on their own.
+    include "us(basic)"
+
+    // FK24 (evdev keycode 202) carries no symbol in stock evdev/inet.
+    // super-router.ps1 sends it when WSLg's RDP client eats a physical Super
+    // press, so binding it to Super_L and folding it into Mod4 is what puts a
+    // working Super/Mod4 modifier back in the session. The explicit
+    // modifier_map is kept for the reason wsl-keymap.xkb gives at length: the
+    // included `pc` component already binds Mod4 by KEYSYM and would pick this
+    // up as a side effect, and depending on that side effect surviving future
+    // include changes is not something to do quietly.
+    key <FK24> { [ Super_L ] };
+    modifier_map Mod4 { <FK24> };
+
+    // F13 and F14 are the other two keys super-router.ps1 synthesises
+    // (Alt+Tab -> Alt+F13, Alt+F4 -> Alt+F14). Unlike FK24 these DO carry
+    // symbols in inet(evdev) — but the wrong ones: XF86Tools and XF86Launch5,
+    // multimedia keysyms no F13/F14 bind will ever match. Overriding them here
+    // is what makes those two chords bindable at all.
+    key <FK13> { [ F13 ] };
+    key <FK14> { [ F14 ] };
+};

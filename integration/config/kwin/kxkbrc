@@ -1,0 +1,87 @@
+# kxkbrc — the KWin family's keyboard wiring, and the only file in this config
+# pack that currently sets anything.
+#
+# Install it in the same directory as the `kwinrc` beside it (see that file's
+# header for the cascade mechanism, and docs/install-wsl-kwin.md for the
+# walkthrough):
+#
+#     cp integration/config/kwin/kxkbrc ~/.local/share/wsl-desktop/kwin/
+#
+# IT NEEDS A SECOND FILE, in your own XKB directory, and does nothing useful
+# without it:
+#
+#     mkdir -p ~/.config/xkb/symbols
+#     cp integration/keymap/wsl-symbols ~/.config/xkb/symbols/wsl
+#
+# ---------------------------------------------------------------------------
+# WHAT THIS IS FOR
+# ---------------------------------------------------------------------------
+#
+# WSLg's RDP client (msrdc.exe) swallows the physical Super/Windows key before
+# any compositor on this side ever sees a scancode for it.
+# integration/windows/super-router.ps1 works around that by translating a Super
+# press into an F24 press on the Windows side; something on this side then has
+# to turn F24 back into a working Super_L/Mod4. The other three families do it
+# with a complete keymap file loaded directly (integration/keymap/
+# wsl-keymap.xkb). KWin has no "load this keymap file" setting, so this family
+# does it the way X and libxkbcommon were always meant to: a named layout,
+# resolved through the ordinary rules, from a component installed in the user's
+# own XKB include path.
+#
+# `LayoutList=wsl` and `VariantList=super` name the component that
+# ~/.config/xkb/symbols/wsl provides. libxkbcommon 1.8.1 searches
+# $XDG_CONFIG_HOME/xkb ahead of the system tree, so nothing under
+# /usr/share/X11/xkb is touched and no root is needed — which is what makes
+# this compatible with position #1 at all. Uninstall is deleting one file.
+#
+# ---------------------------------------------------------------------------
+# MEASURED, END TO END (task4-evidence/keymap-battery.txt)
+# ---------------------------------------------------------------------------
+#
+# Both halves were measured on the parity rig against a real nested
+# kwin_wayland 6.6.4, because a keymap that is merely configured is exactly the
+# kind of thing KConfig will accept forever without doing anything:
+#
+#   * THE COMPONENT COMPILES. `xkbcomp -w0` accepts it inside a complete
+#     keymap, and libxkbcommon 1.8.1 — called directly, since xkbcli is not
+#     installed — resolves layout `wsl` variant `super` from a user-level
+#     include path with FK24 giving Super_L and folded into Mod4. With neither
+#     user path set the same layout does not compile at all, which is the
+#     control that makes the other two arms mean something.
+#
+#   * KWIN ACTUALLY USES IT. The keymap KWin sends its own clients over
+#     wl_keyboard.keymap is 65587 bytes with this file cascaded and 65528
+#     without it — and those are exactly the sizes libxkbcommon computed
+#     independently for wsl(super) and for plain `us`, plus the trailing NUL
+#     libwayland counts. That is the artifact itself crossing a socket, not
+#     KWin describing itself. KWin's own /Layouts interface agrees: it names
+#     `wsl` with this file and reports an unnamed default without it.
+#
+#   * A MISSING COMPONENT IS SAFE. If this file is installed but
+#     ~/.config/xkb/symbols/wsl is not, KWin falls back to exactly the stock
+#     keymap and the session starts normally — it does NOT refuse to start the
+#     way sway does with an unreadable `xkb_file`. It also says nothing at all
+#     about it (zero xkbcommon errors), which is this family's silence problem
+#     again: if your Super key is dead, check that the component is installed
+#     rather than looking for an error message that will never come.
+#
+# WHAT IS STILL NOT MEASURED, and it is the half you will actually feel:
+# whether pressing the key produces Super_L in an application. This project's
+# rig is headless and its host seat advertises capabilities(0) — no keyboard,
+# no pointer — so no key event can be delivered into KWin here at all. The
+# keymap is proven; the keystroke is a golden-device item in
+# docs/verification.md.
+#
+# ---------------------------------------------------------------------------
+# YOUR OWN kxkbrc STILL WINS
+# ---------------------------------------------------------------------------
+#
+# Same cascade as the kwinrc beside this file: if you have your own
+# $XDG_CONFIG_HOME/kxkbrc setting LayoutList, it overrides this one and your
+# layout is what KWin uses. If you already have a keyboard layout you care
+# about, add the component to your own list rather than letting this file
+# replace it — `wsl` is a layout like any other and composes the same way.
+
+[Layout]
+LayoutList=wsl
+VariantList=super

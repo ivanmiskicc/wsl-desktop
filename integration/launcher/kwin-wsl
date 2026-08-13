@@ -39,7 +39,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 #
 #   --wayland-display <host socket>  -s <our own per-run socket>
-#   --width <W> --height <H>
+#   --width <W> --height <H>  --no-lockscreen
 #
 #   * `-s <name>` ALWAYS, and never KWin's own default. `kwin_wayland --help`
 #     says the default socket is literally `wayland-0` — so left alone KWin
@@ -64,6 +64,18 @@ set -euo pipefail
 #     rootful -shm server (integration/launcher/xwayland-wsl) on top of this.
 #     NOTE the distro's own inert systemd unit runs kwin_wayland_wrapper WITH
 #     --xwayland; we never use that unit.
+#   * `--no-lockscreen` ALWAYS. A standalone kwin_wayland registers a working
+#     screen locker whose GREETER cannot run in this scope (it needs QML from
+#     plasma-workspace, which the standalone scope call does not install), and
+#     6 measured runs out of 6 ended with the whole session killed by SIGUSR1
+#     at exit 138 once anything called Lock(). A cascaded config key does NOT
+#     fix it — 3 runs with one proved byte-identical to 3 without. Full
+#     reasoning and the evidence files are at the argv assembly in
+#     step6_spawn_kwin, where the flag is actually added.
+#   * NEVER `--no-global-shortcuts`, though it exists: measured, it changes
+#     nothing this family can observe (identical D-Bus object and service
+#     lists), and it would be the flag that removes Alt+Tab. Same law as the
+#     config keys — nobody has watched it take effect, so it does not ship.
 #   * NEVER `--drm`, `--virtual`, `--wayland-fd`. Each selects a different
 #     backend entirely, and the nested-Wayland backend is the whole adapter.
 #   * NEVER `--exit-with-session` and never a positional `applications`
@@ -824,11 +836,47 @@ step5_pick_socket() {
 
 step6_spawn_kwin() {
   local host="$1"
+  # --no-lockscreen IS LOAD-BEARING, and it is a flag rather than a config key
+  # because measurement said so (Task 4, task4-evidence/lock-battery.txt and
+  # lock-repeat.txt). The short version:
+  #
+  #   * A stock standalone kwin_wayland REGISTERS the screen locker:
+  #     org.freedesktop.ScreenSaver and org.kde.screensaver are live bus names
+  #     and /ScreenSaver answers. Any application on the session bus can call
+  #     Lock() — it is the ordinary freedesktop idle/lock interface, not
+  #     something exotic.
+  #   * The greeter CANNOT WORK in this scope. kscreenlocker_greet needs QML
+  #     from `org.kde.plasma.private.sessions`, which ships in plasma-workspace
+  #     — the package the standalone scope call deliberately does not install.
+  #     It fails over to a built-in locker, that fails too, and it terminates.
+  #   * The consequence is not cosmetic: 6 runs out of 6, the greeter's collapse
+  #     ended with SIGUSR1 delivered across the session — the compositor
+  #     subshell, the session command and this launcher all died with exit 138,
+  #     leaving per-run files behind. A client that connected during the locked
+  #     window hung (wl-paste exit 124) instead of being served.
+  #   * A CONFIG KEY CANNOT FIX THIS, which is why nothing about it lives in the
+  #     cascaded config pack. A cascaded kscreenlockerrc with
+  #     [Daemon] Autolock=false LockGrace=0 LockOnResume=false Timeout=0 was run
+  #     3 times against 3 stock runs: byte-identical outcomes, 138 every time.
+  #     A key can switch off an automatic timer; it cannot unregister a D-Bus
+  #     method, and the method is what is reachable.
+  #   * The flag removes the whole mechanism: no bus name, no /ScreenSaver
+  #     object, Lock() answers UnknownObject at exit 2, zero kscreenlocker lines
+  #     anywhere in the log, and the compositor keeps serving clients normally.
+  #
+  # --no-global-shortcuts is NOT passed, and that is also a measurement rather
+  # than an omission. It exists (Task 1), but the arm that ran with it produced
+  # a D-Bus object list and service-name list IDENTICAL to stock — KWin still
+  # owns org.kde.kglobalaccel either way — so this family has no observable for
+  # what it changes, and a flag nobody has watched take effect does not ship,
+  # exactly as a config key would not. It is also not obviously wanted: KWin's
+  # global shortcuts are how Alt+Tab and the window-management keys work.
   local -a kwin_argv=(
     --wayland-display "${host}"
     -s "${KWIN_SOCKET}"
     --width "${RESULT_WIDTH}"
     --height "${RESULT_HEIGHT}"
+    --no-lockscreen
   )
 
   local reuse_bus=0

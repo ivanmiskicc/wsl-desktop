@@ -27,7 +27,13 @@ set -uo pipefail
 #   2. THE REST OF THE ARGV. `--xwayland` (v1 ships no X11 because KWin spawns
 #      Xwayland without `-shm`), `--drm`/`--virtual`/`--wayland-fd` (each
 #      selects a different backend entirely) and `--exit-with-session` (see
-#      section 5) are all invisible until a real WSLg box. The normal case
+#      section 5) are all invisible until a real WSLg box. So is the ABSENCE of
+#      `--no-lockscreen`, and worse than invisible: without it KWin's screen
+#      locker is live, its greeter cannot run in this scope, and 6 measured runs
+#      out of 6 ended with the compositor, the session AND the launcher killed
+#      by SIGUSR1 (Task 4). Its neighbour `--no-global-shortcuts` is asserted
+#      ABSENT for the opposite reason — nothing observable changes when it is
+#      passed, so it is a line nobody has watched take effect. The normal case
 #      asserts the WHOLE argv string, exactly, and then each flag again on its
 #      own so a failure says WHICH part broke.
 #   3. THE FOUR EMPTY NAMESPACES. KWin auto-selects its compositing path from
@@ -51,8 +57,10 @@ set -uo pipefail
 # of the guards it checks are ANNOUNCEMENT-ONLY: the suite reads the dry-run
 # contract, so it can prove the launcher SAYS the right thing and never that
 # the behaviour behind it is right. Deleting the real code under each one
-# leaves all 91 checks green — measured, not assumed
-# (task3-evidence/mutation-battery.txt, the LIMIT section):
+# leaves EVERY check in this suite green — measured, not assumed
+# (task3-evidence/mutation-battery.txt, the LIMIT section, taken when the suite
+# had 91 checks; Task 4 added two more and the three gaps below are unchanged
+# by them):
 #
 #   * the TERM-the-child teardown ordering (`terminate_kwin` may signal the
 #     wrapper instead and nothing here notices) — Task 2 measured that a TERM
@@ -497,10 +505,11 @@ test_normal_run() {
   fi
 
   # THE ARGV, byte for byte. Everything about this line is load-bearing: the
-  # explicit host, our own -s (KWin's default is `wayland-0`), and the size
-  # request — with NOTHING else, because every other flag KWin takes selects a
-  # different backend or turns on an Xwayland this family does not ship.
-  local expected_argv="dbus-run-session -- ${DEFAULT_KWIN} --wayland-display wayland-0 -s ${sock} --width ${DRY_RUN_GEOMETRY%x*} --height ${DRY_RUN_GEOMETRY#*x}"
+  # explicit host, our own -s (KWin's default is `wayland-0`), the size request
+  # and --no-lockscreen — with NOTHING else, because every other flag KWin takes
+  # selects a different backend or turns on an Xwayland this family does not
+  # ship.
+  local expected_argv="dbus-run-session -- ${DEFAULT_KWIN} --wayland-display wayland-0 -s ${sock} --width ${DRY_RUN_GEOMETRY%x*} --height ${DRY_RUN_GEOMETRY#*x} --no-lockscreen"
   local actual_argv
   actual_argv="$(spawn_argv)"
   if [[ "${actual_argv}" == "${expected_argv}" ]]; then
@@ -532,6 +541,29 @@ test_normal_run() {
     record PASS "normal: argv names the host display explicitly" "--wayland-display wayland-0"
   else
     record FAIL "normal: argv names the host display explicitly" "line=${line}"
+  fi
+  # --no-lockscreen, and its absence is a session-killer rather than a missing
+  # nicety. Measured in Task 4 (task4-evidence/lock-battery.txt,
+  # lock-repeat.txt): a standalone KWin registers a working screen locker whose
+  # greeter cannot run without plasma-workspace, KWin reaches the locked state
+  # ON ITS OWN, and 6 runs out of 6 with the locker enabled ended with the
+  # compositor, the session and the launcher all killed by SIGUSR1 at exit 138.
+  # A cascaded config key was measured NOT to prevent it, which is why this is a
+  # flag here and not a line in integration/config/kwin/kwinrc.
+  if grep -qE ' --no-lockscreen( |$)' <<<"${line}"; then
+    record PASS "normal: argv always carries --no-lockscreen" "--no-lockscreen present"
+  else
+    record FAIL "normal: argv always carries --no-lockscreen" "line=${line} — without it the screen locker is live, its greeter cannot run in this scope, and its collapse takes the whole session down (measured 6/6, exit 138)"
+  fi
+  # ...and NOT its neighbour. --no-global-shortcuts exists, but nothing this
+  # family can observe changes when it is passed (identical D-Bus object and
+  # service-name lists; KWin still owns org.kde.kglobalaccel either way), and it
+  # would be the flag that removes Alt+Tab. Same law as the config keys: a line
+  # nobody has watched take effect does not ship.
+  if grep -qE ' --no-global-shortcuts( |$)' <<<"${line}"; then
+    record FAIL "normal: argv never carries --no-global-shortcuts" "line=${line} — measured to change nothing observable, and it is how Alt+Tab and the window-management keys are delivered"
+  else
+    record PASS "normal: argv never carries --no-global-shortcuts" "absent"
   fi
   if grep -qE " --width ${DRY_RUN_GEOMETRY%x*} --height ${DRY_RUN_GEOMETRY#*x}( |$)" <<<"${line}"; then
     record PASS "normal: the queried host mode becomes --width/--height, with the refresh rate dropped" "--width/--height from ${DRY_RUN_MODE}"
@@ -903,7 +935,7 @@ test_dbus_reuses_an_existing_bus() {
   # wrapper, never about what the compositor is asked for.
   local sock
   sock="$(announced_socket)"
-  if [[ "$(spawn_argv)" == "${DEFAULT_KWIN} --wayland-display wayland-0 -s ${sock} --width ${DRY_RUN_GEOMETRY%x*} --height ${DRY_RUN_GEOMETRY#*x}" ]]; then
+  if [[ "$(spawn_argv)" == "${DEFAULT_KWIN} --wayland-display wayland-0 -s ${sock} --width ${DRY_RUN_GEOMETRY%x*} --height ${DRY_RUN_GEOMETRY#*x} --no-lockscreen" ]]; then
     record PASS "D-Bus: reusing a bus does not change the compositor's argv" "$(spawn_argv)"
   else
     record FAIL "D-Bus: reusing a bus does not change the compositor's argv" "got '$(spawn_argv)'"

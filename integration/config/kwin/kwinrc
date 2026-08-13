@@ -1,0 +1,122 @@
+# kwinrc — the KWin family's cascaded KConfig file.
+#
+# This is NOT a snippet you source, and it is NOT your kwinrc. Install the
+# DIRECTORY it lives in; the `kwin-wsl` launcher prepends that directory to
+# $XDG_CONFIG_DIRS, and KConfig's own cascade does the rest:
+#
+#     mkdir -p ~/.local/share/wsl-desktop/kwin
+#     cp integration/config/kwin/kwinrc  ~/.local/share/wsl-desktop/kwin/
+#     cp integration/config/kwin/kxkbrc  ~/.local/share/wsl-desktop/kwin/
+#
+# See docs/install-wsl-kwin.md for the full walkthrough, including the keymap
+# component kxkbrc depends on and the complete uninstall inventory.
+#
+# ---------------------------------------------------------------------------
+# THE MECHANISM IS A CASCADE, AND ITS HAZARD IS THE OPPOSITE OF THE OTHER THREE
+# ---------------------------------------------------------------------------
+#
+# The Hyprland, sway and x11shim adapters all ship a SNIPPET that you include
+# from your own config, and their danger is that our lines could override
+# yours — which is why those files are careful about include order.
+#
+# KWin has no `source`/`include` directive at all, so that pattern cannot work
+# here. KConfig instead cascades: a `kwinrc` in a directory named by
+# $XDG_CONFIG_DIRS supplies keys, and YOUR OWN $XDG_CONFIG_HOME/kwinrc
+# OVERRIDES IT, key by key. So the hazard runs the other way: our file is the
+# WEAKER one by construction, and anything you set yourself wins without you
+# doing anything at all.
+#
+# That is a promise, and it is measured rather than asserted
+# (.superpowers/sdd/2026-08-13-kwin-adapter-v1/task4-evidence/
+# cascade-battery.txt, against a running kwin_wayland 6.6.4, read back through
+# KWin's own D-Bus support information):
+#
+#   * with our directory on $XDG_CONFIG_DIRS, our value reaches KWin;
+#   * with it absent, KWin uses its own default;
+#   * with a value of YOURS in $XDG_CONFIG_HOME/kwinrc, KWin uses YOURS —
+#     demonstrated with a third value that is neither ours nor the default, so
+#     "you won" cannot be confused with "our file did nothing";
+#   * and KWin never copies our values down into the kwinrc it writes for
+#     itself, so deleting our directory really does remove them.
+#
+# The launcher never reads, writes, moves or backs up your kwinrc. KWin does
+# write one — it authors its own [Desktops] and [Xwayland] groups in
+# $XDG_CONFIG_HOME wherever it runs, exactly as it does on any machine — and
+# the uninstall inventory in docs/install-wsl-kwin.md says so plainly.
+#
+# ---------------------------------------------------------------------------
+# WHY THIS FILE SETS NOTHING, AND WHY IT STILL SHIPS
+# ---------------------------------------------------------------------------
+#
+# Every key considered for this file was measured first, because KConfig has NO
+# CONFIG-ERROR CHANNEL WHATSOEVER: a bogus group and a bogus key produce no
+# warning, no log line, no D-Bus signal and no exit code anywhere — the
+# categorized `kwin_*.debug=true` logging says nothing about them (proven with
+# the channel demonstrably live), `org.kde.KWin.reconfigure()` returns success
+# in silence, and the valid keys in the very same file still take effect. A
+# key that does nothing here is indistinguishable from a key that works, so
+# this family's law is that a key which cannot be shown to have an OBSERVABLE
+# EFFECT, with a negative control, does not ship.
+#
+# Under that law, nothing survived:
+#
+#   * THE SCREEN LOCKER — the one key class the plan expected to land here — is
+#     handled by the launcher's `--no-lockscreen` flag instead, and not as a
+#     matter of taste. A standalone KWin's locker is genuinely reachable (it
+#     owns org.freedesktop.ScreenSaver), its greeter cannot run without
+#     plasma-workspace, and when it collapses it takes the whole session down:
+#     6 measured runs out of 6 died with SIGUSR1 at exit 138. A cascaded
+#     kscreenlockerrc with [Daemon] Autolock=false, LockGrace=0,
+#     LockOnResume=false and Timeout=0 was run against that, three times, and
+#     was byte-identical to no config at all. A key can stop an automatic
+#     timer; it cannot unregister a D-Bus method, and the method is the thing
+#     that is reachable. The flag removes the mechanism outright.
+#   * COMPOSITING AND LATENCY keys: KWin auto-selects QPainter on a host that
+#     advertises no dmabuf, which is the entire architecture of this adapter,
+#     and there is nothing left to select. Nothing here was shown to change a
+#     measurement on the rig.
+#   * SIZE AND SCALE: the nested output is an xdg_toplevel and the host's
+#     configure() has the last word — three different requested geometries
+#     produced one identical nested size. A scale or size key would be a line
+#     nobody has watched take effect.
+#   * ANYTHING COSMETIC is out by position #4 regardless: no theme, no
+#     decoration, no wallpaper, no effects, no keybind rice. What you see is
+#     KWin's own stock default plus WSL wiring.
+#
+# So this file deliberately carries no settings. It still ships because the
+# launcher prepends our directory ONLY when a readable `kwinrc` is in it — the
+# file's presence is what turns the cascade on for the whole directory, and
+# `kxkbrc` beside it is the file that currently carries the wiring. Removing
+# this file would silently switch off the keymap too.
+#
+# No multi-line-block discipline is needed here, unlike
+# integration/config/hyprland-wsl.conf where docs/traps.md #3 makes a one-line
+# `block { key = val }` silently do nothing. KConfig's format is flat
+# `[Group]` headers over `Key=Value` lines; there is no block form to get
+# wrong. Its own hazard is the one described above — that it accepts anything,
+# including nonsense, without a murmur.
+#
+# ---------------------------------------------------------------------------
+# DEFERRED, AND COMMENTED OUT ON PURPOSE
+# ---------------------------------------------------------------------------
+#
+# Left here so the next person can see what was considered and what would have
+# to be true to enable it — not as a suggestion.
+#
+# Screen-locker keys. Do NOT uncomment these expecting them to protect you:
+# they were measured to change nothing about the failure above, and they belong
+# in kscreenlockerrc rather than here in any case. They are recorded only so
+# nobody re-derives the same dead end.
+#
+#   (in a kscreenlockerrc beside this file)
+#   [Daemon]
+#   Autolock=false
+#   Timeout=0
+#
+# Output scale, once anything is measured to honour it. `kwin_wayland --scale`
+# exists and is not passed by the launcher for the same reason no key is set
+# here; if a future rig run shows either taking effect, this is where the key
+# form would go.
+#
+#   [Xwayland]
+#   Scale=1
