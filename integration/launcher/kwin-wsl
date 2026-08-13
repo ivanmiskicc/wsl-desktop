@@ -100,6 +100,28 @@ set -euo pipefail
 # type, and answering it with a blank window and a silent log is precisely the
 # silent-wrong-answer class this family is supposed to be careful about.
 #
+# THE QUOTING ROUND-TRIP IS NOT AN ARGUMENT FOR EITHER SIDE, AND SAYING SO IS
+# THE HONEST VERSION OF THIS CASE. `--exit-with-session` takes a string and
+# splits it; this launcher's own `bash -c` shim takes a string and splits it.
+# Any layer that turns a command into a string inherits the same round-trip, so
+# the difference is not who has quoting bugs — it is what each does when one
+# happens. Measured with a session path CONTAINING A SPACE, one variable
+# changed at a time (task3-evidence/m2-quoting-roundtrip.txt):
+#
+#   A  --exit-with-session <spaced path>, unquoted -> session NEVER RAN, and
+#      the compositor SURVIVED the full 20s run. Nothing anywhere said why.
+#   B  --exit-with-session '<spaced path>', quoted -> ran, and KWin exited with
+#      it. So A is purely a quoting failure, not a broken path.
+#   C  this launcher, same unquoted string -> session never ran EITHER, and the
+#      launcher exited 127 with bash naming the path it could not find, then
+#      tore the compositor down.
+#   D  this launcher, quoted -> ran, exit 0.
+#
+# A and C fail on identical input. A is silent and leaves an empty compositor
+# running; C prints the path and stops. Every quoting bug in a serialization
+# shim lands in KWin's silent class and in bash's loud one, which is the whole
+# reason the failure mode — not the feature list — decided this.
+#
 # Supervising instead:
 #   * a session given as ARGV runs directly, with no shell interposed;
 #   * a session given as a STRING (WSLDESK_KWIN_SESSION) runs through
@@ -424,6 +446,7 @@ KWIN_STARTTIME=""
 WRAPPER_PID=""
 TRACKED_PID=""
 SESSION_PID=""
+SESSION_STARTTIME=""
 SPAWNED=0
 
 # ---------------------------------------------------------------------------
@@ -507,6 +530,59 @@ find_kwin_child() {
 # start is ever signalled.
 # ---------------------------------------------------------------------------
 
+# terminate_session — stop the session command we forked.
+#
+# THE HOLE THIS CLOSES, measured before it was fixed
+# (task3-evidence/m3-orphan-before.txt): a Ctrl-C at a terminal signals the
+# whole foreground process group, so the session gets its own SIGINT and this
+# never comes up. But `kill -TERM <launcher>` — what a script, a supervisor, a
+# systemd unit or a `timeout` wrapper sends — signals ONLY the launcher. The
+# compositor, the wrapper, the bus and every per-run file were already being
+# torn down correctly; the SESSION was not, and it survived **reparented to
+# PID 1, pointed at a compositor that no longer exists**. Its windows are gone,
+# its socket is gone, and nothing will ever reap it.
+#
+# Identity here is simpler than the compositor's and needs no conjunction with
+# a name in it: the session is our own DIRECT CHILD, so "still our child" plus
+# "still the same process instance" is the whole claim —
+#   * ppid == this shell's pid (a direct child cannot be reparented while its
+#     parent lives, so this really does say "the one we forked"), and
+#   * /proc/<pid>/stat field 22 (starttime) captured at fork, which defends a
+#     recycled pid by naming the process INSTANCE.
+# Deliberately NO comm or exe check: the session is whatever the user named,
+# and this launcher has no business having an opinion about what that is.
+#
+# WHAT IT DOES NOT DO, stated rather than implied: it signals the process we
+# forked, not a process group. A session that forks children of its own and
+# does not reap them leaves those children behind, exactly as any supervisor
+# does that has not put its child in a new process group. Putting it in one is
+# not free — it changes who receives the terminal's Ctrl-C — so v1 signals what
+# it started and says so.
+terminate_session() {
+  [[ -n "${SESSION_PID}" ]] || return 0
+  kill -0 "${SESSION_PID}" 2>/dev/null || return 0
+  if [[ "$(ppid_of "${SESSION_PID}")" != "$$" ]] \
+    || [[ -n "${SESSION_STARTTIME}" && "$(starttime_of "${SESSION_PID}")" != "${SESSION_STARTTIME}" ]]; then
+    err "not signalling pid=${SESSION_PID}: it is no longer the session process this launcher started. Leaving it alone."
+    return 0
+  fi
+  log "stopping the session (pid ${SESSION_PID}) before the compositor it runs inside"
+  kill -TERM "${SESSION_PID}" 2>/dev/null || true
+  local waited=0
+  while kill -0 "${SESSION_PID}" 2>/dev/null && [[ "${waited}" -lt "${TERM_TICKS}" ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "${SESSION_PID}" 2>/dev/null; then
+    if [[ "$(ppid_of "${SESSION_PID}")" == "$$" ]]; then
+      err "the session ignored TERM for $((TERM_TICKS / 10))s — sending KILL to pid=${SESSION_PID}"
+      kill -KILL "${SESSION_PID}" 2>/dev/null || true
+    else
+      err "post-TERM identity loss on session pid=${SESSION_PID} — skipping KILL, leaving it alone."
+    fi
+  fi
+}
+
 terminate_kwin() {
   [[ -n "${KWIN_PID}" ]] || return 0
   kill -0 "${KWIN_PID}" 2>/dev/null || return 0
@@ -583,6 +659,13 @@ remove_own_kwin_socket() {
 cleanup() {
   local ec=$?
   trap - EXIT
+  # THE SESSION FIRST, and the order is the point: it runs INSIDE the
+  # compositor, so stopping the compositor first would pull the socket out from
+  # under a process that is still running and leave it to discover that on its
+  # own. Stopping the session first lets it exit into a world that is still
+  # there. (It is also the only thing standing between a `kill -TERM
+  # <launcher>` and a session reparented to PID 1 — see terminate_session.)
+  terminate_session
   terminate_kwin
   reap_wrapper
   # Guarded on SPAWNED, so a dry run's promise that nothing side-effectful
@@ -942,6 +1025,21 @@ step7_run_session() {
     log "Run applications inside it with:"
     log "  WAYLAND_DISPLAY=${KWIN_SOCKET} <your app>"
     log "(that is KWin's own socket, not WSLg's — your existing session keeps its own.)"
+    # THE LAUNCHER'S EXIT STATUS IS THE SESSION'S, and with no session there is
+    # nothing to mirror — so the compositor's status is LOGGED and this returns
+    # 0. That is a decision, not an oversight, and it is the same one
+    # xwayland-wsl's equivalent branch makes.
+    #
+    # The reasoning: this launcher's status answers "did the thing you asked me
+    # to run succeed?". With a session command that is the session's own status
+    # (below). With none, what the user asked for was a compositor to point
+    # things at, and it came up, ran, and stopped when they interrupted it —
+    # which succeeded. A compositor that exits nonzero after a good start is
+    # worth SAYING, and it is said; whether it should also be worth EXITING
+    # nonzero for is a family-wide question, because changing it here alone
+    # would make two launchers in the same project answer the same situation
+    # differently. Left consistent, flagged for Tasks 5/6 rather than settled
+    # unilaterally in a fix round.
     local rc=0
     if wait "${TRACKED_PID}"; then rc=0; else rc=$?; fi
     log "kwin_wayland exited with status ${rc}."
@@ -968,9 +1066,15 @@ step7_run_session() {
   log "session: ${cmd[*]}"
   "${cmd[@]}" &
   SESSION_PID=$!
+  # Captured immediately, because it is what lets the exit trap tell this
+  # process instance from a recycled pid (see terminate_session).
+  SESSION_STARTTIME="$(starttime_of "${SESSION_PID}")"
   local rc=0
   if wait "${SESSION_PID}"; then rc=0; else rc=$?; fi
+  # Cleared on the normal path so the exit trap does not signal a pid that has
+  # already exited and may since have been reused.
   SESSION_PID=""
+  SESSION_STARTTIME=""
   log "session command exited with status ${rc} — stopping the compositor."
   return "${rc}"
 }

@@ -47,6 +47,29 @@ set -uo pipefail
 # WSLDESK_TEST_KWIN at a path that does not exist, so a regression that got
 # past the guard would fail to exec rather than leave a KWin behind.
 #
+# WHAT THIS SUITE CANNOT PROVE, named here rather than discovered later. Three
+# of the guards it checks are ANNOUNCEMENT-ONLY: the suite reads the dry-run
+# contract, so it can prove the launcher SAYS the right thing and never that
+# the behaviour behind it is right. Deleting the real code under each one
+# leaves all 91 checks green — measured, not assumed
+# (task3-evidence/mutation-battery.txt, the LIMIT section):
+#
+#   * the TERM-the-child teardown ordering (`terminate_kwin` may signal the
+#     wrapper instead and nothing here notices) — Task 2 measured that a TERM
+#     to the wrapper orphans both the daemon and the compositor to PID 1;
+#     Task 5's e2e owns the standing check.
+#   * `QT_FORCE_STDERR_LOGGING=1` in the compositor's environment (the export
+#     can go while the spawn line still names it) — NOT covered anywhere
+#     automated yet; Task 5 should assert a line KWin is known to print, never
+#     log-non-empty.
+#   * the private bus' address hand-back (the `set_env` can go while the ACTION
+#     still promises it) — covered by the live probe's private arm, which reads
+#     the SESSION's own DBUS_SESSION_BUS_ADDRESS.
+#
+# Behaviour is measured by tools/parity-rig/run-kwin.sh, by the live launcher
+# probe in task3-evidence/, and by Task 5's suite. This file is the CONTRACT's
+# test, and the distinction is load-bearing rather than pedantic.
+#
 # Every invocation runs the launcher under `env -i` with a minimal fixed PATH,
 # a fresh scratch HOME, a fresh scratch XDG_RUNTIME_DIR and a fresh scratch
 # WSLDESK_HOME (never the real ones) — this is what makes the mocked
@@ -572,6 +595,8 @@ test_normal_run() {
   # terminal shows nothing) — and scoped to the compositor rather than exported
   # into the user's session, so it is announced in the spawn line and must NOT
   # be an EXPORT line.
+  # ANNOUNCEMENT-ONLY (see the header): the export itself can be deleted with
+  # this check still green. Nothing automated covers the real export yet.
   if grep -q 'QT_FORCE_STDERR_LOGGING=1 in its environment' <<<"${line}"; then
     record PASS "normal: QT_FORCE_STDERR_LOGGING=1 is in the compositor's environment" "announced on the spawn line"
   else
@@ -777,6 +802,9 @@ test_session_from_env() {
   # orphans BOTH the daemon and the compositor to PID 1, still running
   # (measured). The announcement has to say which one gets the signal, because
   # that is the only place a reader can check it without a rig.
+  # ANNOUNCEMENT-ONLY (see the header): this proves the contract says
+  # TERM-the-child, not that terminate_kwin signals the child. Deleting the
+  # real behaviour leaves this green.
   if grep -q "never the dbus-run-session wrapper" <<<"${LAST_STDOUT}"; then
     record PASS "WSLDESK_KWIN_SESSION: the teardown announces TERM-the-child, never the wrapper" "a TERM to the wrapper orphans the daemon AND the compositor to PID 1"
   else
@@ -906,6 +934,9 @@ test_dbus_starts_a_private_bus_when_there_is_none() {
   # where a plain shell has no DBUS_SESSION_BUS_ADDRESS to inherit.
   local sock
   sock="$(announced_socket)"
+  # ANNOUNCEMENT-ONLY (see the header) — but this one IS covered for real, by
+  # the live probe's private arm, which reads the SESSION's own
+  # DBUS_SESSION_BUS_ADDRESS rather than the launcher's promise about it.
   if grep -qxF "ACTION once that private bus is up: read its address back from ${LAST_RUNTIME}/${sock}.dbusaddr and export DBUS_SESSION_BUS_ADDRESS for the session, so the session and the compositor share ONE bus" <<<"${LAST_STDOUT}"; then
     record PASS "D-Bus: the private bus' address is handed back to the session" "exact ACTION line matched, naming the per-run file beside our socket"
   else
