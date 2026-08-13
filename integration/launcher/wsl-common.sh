@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wsl-common.sh — the plumbing shared by the wsl-desktop launchers
-# (integration/launcher/hyprland, integration/launcher/sway and
-# integration/launcher/xwayland-wsl).
+# (integration/launcher/hyprland, integration/launcher/sway,
+# integration/launcher/xwayland-wsl and integration/launcher/kwin-wsl).
 #
 # SOURCED, never executed: this file only defines constants and functions.
 # It deliberately does not `set -euo pipefail` — the sourcing launcher
@@ -23,8 +23,8 @@
 #   * invoke_powershell_ps1 (wslpath -w + -File, never -Command)
 #   * require_wslg — the refuse-without-WAYLAND_DISPLAY guard
 #   * refuse_self_exec — the refuse-to-run-ourselves guard (used by the
-#     xwayland-wsl launcher; the sway launcher keeps its own inline copy,
-#     see that function's comment)
+#     xwayland-wsl and kwin-wsl launchers; the sway launcher keeps its own
+#     inline copy, see that function's comment)
 #   * query_display_mode / resolve_scale — the WSLDESK_MODE and
 #     WSLDESK_SCALE overrides and the host display-mode query behind them
 #   * schedule_window_restore — the backgrounded restore-window.ps1 retry
@@ -40,13 +40,20 @@
 # a function and the thing that uses it.
 #
 # Not every function here is called by every launcher either.
-# resolve_scale is hyprland-only in v1 (sway's generated config carries no
-# scale directive). It lives here because WSLDESK_SCALE is a shared
-# contract name whose one validator should not fork the day sway starts
-# emitting `output * scale`. refuse_self_exec likewise has exactly one
-# caller today (xwayland-wsl): the sway launcher keeps the inline copy it
-# mutation-tested rather than re-pointing it here — see that function's
-# own comment for why that is deliberate and not an oversight.
+# resolve_scale is hyprland-only in v1: sway's generated config carries no
+# scale directive, and the kwin-wsl launcher does not pass KWin's `--scale`
+# (its own header says why — the sizing flags beside it were measured to
+# have no observable effect, so a scale flag on top of them is a wiring
+# line nobody has watched take effect). It lives here because WSLDESK_SCALE
+# is a shared contract name whose one validator should not fork the day one
+# of them starts emitting a scale.
+#
+# refuse_self_exec used to say "exactly one caller today"; that wording is
+# retired, because kwin-wsl is now the second and calls it for BOTH things
+# a user can point back at a launcher (its session command and its
+# compositor binary). The sway launcher still keeps the inline copy it
+# mutation-tested rather than re-pointing it here — see that function's own
+# comment for why that is deliberate and not an oversight.
 
 # ---------------------------------------------------------------------------
 # Diagnostics + the dry-run contract
@@ -156,7 +163,10 @@ require_wslg() {
 # The sway launcher keeps its own inline copy of this check on purpose — it
 # is mutation-tested behind that family's 60-check suite, and re-pointing it
 # here would buy nothing; harmonizing the two is on the x11shim plan's
-# deferred list rather than done in passing.
+# deferred list (and the kwin plan's) rather than done in passing.
+#
+# Callers: xwayland-wsl (session command, X server binary) and kwin-wsl
+# (session command, compositor binary).
 refuse_self_exec() {
   local target="$1" context="${2:-}" self resolved
 

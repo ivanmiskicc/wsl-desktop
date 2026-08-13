@@ -1,0 +1,1063 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# kwin-wsl — the wsl-desktop launcher for the KWin family: a standalone,
+# unpatched, stock `kwin_wayland` nested inside the WSLg session you are
+# already in, plus the session command you name, running inside it.
+#
+# Installed by users to ~/.local/bin alongside wsl-common.sh (which this
+# sources from beside itself, same as the other three launchers).
+#
+# v1 is a PURE INTEGRATION adapter: zero KWin patches, zero Xwayland patches,
+# nothing compiled. KWin's nested Wayland backend offers OpenGL only when the
+# host advertises zwp_linux_dmabuf_v1 and otherwise falls back to its own
+# QPainter/wl_shm path, which is the path WSLg's dmabuf-less host accepts —
+# so unlike sway (WLR_RENDERER=pixman) there is NOTHING TO SELECT, and this
+# launcher exports NO compositor environment variable at all. Proven on the
+# rig, not inferred: task2-evidence/ has an unpatched kwin_wayland 6.6.4
+# surviving 35s nested in a seat-bearing dmabuf-less host, presenting through
+# wl_shm, with KWin's own D-Bus reporting `Compositing Type: QPainter`.
+#
+# ---------------------------------------------------------------------------
+# WHY THIS FILE IS CALLED kwin-wsl AND NOT kwin
+# ---------------------------------------------------------------------------
+#
+# Families 1 and 2 name their repo files after the binary they start
+# (integration/launcher/hyprland, integration/launcher/sway) and are INSTALLED
+# under a -wsl name. This family breaks that pattern in the repo too, on
+# purpose: the `kwin` package installs /usr/bin/kwin — a symlink to
+# kwin_wayland in 6.6.4, but a distro-owned path either way — so a
+# ~/.local/bin/kwin would SHADOW A DISTRO BINARY for anyone whose PATH puts
+# ~/.local/bin first. Position #1 (our packages never change an existing setup)
+# forbids that, so the repo name and the install name are both `kwin-wsl` and
+# there is no name under which this file can be installed that shadows
+# anything. refuse_self_exec below is the backstop for the misnamed install
+# that remains possible.
+#
+# ---------------------------------------------------------------------------
+# ARGV IS A LAW
+# ---------------------------------------------------------------------------
+#
+#   --wayland-display <host socket>  -s <our own per-run socket>
+#   --width <W> --height <H>
+#
+#   * `-s <name>` ALWAYS, and never KWin's own default. `kwin_wayland --help`
+#     says the default socket is literally `wayland-0` — so left alone KWin
+#     serves a name a live desktop session can already hold, and the failure
+#     is silent on both sides. The name we pass is per-run and doubles as this
+#     run's cmdline identity token (see IDENTITY LAW), which is why it is
+#     generated rather than fixed.
+#   * `--wayland-display` is optional — KWin selects its Wayland backend from
+#     $WAYLAND_DISPLAY on its own — and is passed anyway because an explicit
+#     host is one less thing to infer when reading a bug report.
+#   * `--width`/`--height` ARE A REQUEST, NOT A GUARANTEE. Measured: three
+#     different requests (1024x768, 800x600, 1280x720) all produced the same
+#     1276x691 nested output, because KWin's nested output is an xdg_toplevel
+#     and the host's configure() has the last word (task2-evidence/geometry.txt
+#     as corrected by MED-5). They are passed because they are the initial ask
+#     and cost nothing; nothing anywhere may assert an exact nested resolution.
+#   * NEVER `--xwayland`. v1 ships no X11: KWin's XwaylandLauncher::start()
+#     builds a hardcoded argv with no `-shm` flag and no setter to request one,
+#     so an Xwayland spawned by KWin reproduces the glamor-death class on real
+#     WSLg. Same call family 2 made (`xwayland disable`,
+#     integration/config/sway-wsl.conf:132). X11 apps today: layer family 6's
+#     rootful -shm server (integration/launcher/xwayland-wsl) on top of this.
+#     NOTE the distro's own inert systemd unit runs kwin_wayland_wrapper WITH
+#     --xwayland; we never use that unit.
+#   * NEVER `--drm`, `--virtual`, `--wayland-fd`. Each selects a different
+#     backend entirely, and the nested-Wayland backend is the whole adapter.
+#   * NEVER `--exit-with-session` and never a positional `applications`
+#     argument — see THE SESSION HAND-OFF below, which is a measured decision
+#     rather than a preference.
+#
+# ---------------------------------------------------------------------------
+# THE SESSION HAND-OFF: SUPERVISED, and the alternative was MEASURED not assumed
+# ---------------------------------------------------------------------------
+#
+# The plan left this open, to be settled by what the binary actually does.
+# `kwin_wayland` offers two ways to hand it a session, and both were run
+# against the real 6.6.4 binary on the rig (task3-evidence/argv-parse-probe.txt,
+# exit-with-session-probe.txt, exit-with-session-probe2.txt):
+#
+#   * the positional `applications` argument is UNUSABLE for anything with
+#     flags in it. `kwin_wayland ... foot -e tmux` dies at parse with
+#     `kwin: Unknown option 'e'.` (exit 1) because QCommandLineParser claims
+#     the flags before the application ever sees them.
+#   * `--exit-with-session <value>` genuinely works, and better than expected:
+#     it splits the value shell-style (`--flag 'one two'` arrives as two argv
+#     entries, the second containing the space), sets WAYLAND_DISPLAY to KWin's
+#     own socket for the child, unsets DISPLAY, and PROPAGATES THE SESSION'S
+#     EXIT STATUS (session exited 3, KWin exited 3).
+#
+# So the choice was not "the flag cannot do it". It was this, measured in the
+# same battery: given a value KWin's splitter cannot turn into a program —
+# an ordinary environment-assignment prefix, `FOO=bar /path/to/session` —
+# **KWin starts nothing at all and says nothing at all**. The session never
+# ran, and in the whole 446-line log of that run (WAYLAND_DEBUG and
+# QT_FORCE_STDERR_LOGGING both on) there is no exec error, no warning, no
+# mention of the value. KWin then SURVIVED the full run with an empty
+# compositor. `GDK_BACKEND=wayland foot` is an ordinary thing for a user to
+# type, and answering it with a blank window and a silent log is precisely the
+# silent-wrong-answer class this family is supposed to be careful about.
+#
+# Supervising instead:
+#   * a session given as ARGV runs directly, with no shell interposed;
+#   * a session given as a STRING (WSLDESK_KWIN_SESSION) runs through
+#     `bash -c`, where env-assignment prefixes, quoting, pipelines and
+#     everything else the user already knows work by definition;
+#   * the no-session case (bring KWin up bare and print what to run) needs
+#     this machinery anyway — `--exit-with-session` has nothing to name there;
+#   * teardown stays OURS and identity-checked in both directions.
+#
+# WHAT SUPERVISING COSTS, stated because it is a real cost: `--exit-with-session`
+# starts the session at the moment KWin itself is ready, whereas this launcher
+# has to decide readiness from outside. KWin has no `-displayfd`-shaped
+# readiness barrier, and its socket is NOT one: it binds and announces its
+# socket BEFORE it checks the host's globals (measured on the H0 rung, where
+# KWin printed `Accepting client connections on sockets` and then died on the
+# missing wl_seat). So the barrier below is "the socket appeared AND the
+# process still identity-checks", and a compositor that dies later than that
+# makes the session's own connect fail with the session's own message.
+#
+# ---------------------------------------------------------------------------
+# IDENTITY LAW — and TWO inherited techniques that CANNOT be used here
+# ---------------------------------------------------------------------------
+#
+#   $ getcap /usr/bin/kwin_wayland
+#   /usr/bin/kwin_wayland cap_sys_nice=ep
+#
+# A binary carrying file capabilities runs NON-DUMPABLE, so the kernel makes
+# /proc/<pid>/exe, /proc/<pid>/environ, /proc/<pid>/maps and /proc/<pid>/fd
+# root-owned. The user who launched KWin cannot read any of them. Two things
+# every other launcher in this repo does are therefore impossible here, and
+# both fail in the direction that looks like success:
+#
+#   1. `readlink -f /proc/<pid>/exe` returns the EMPTY STRING for a live,
+#      healthy KWin — so an exe-equality identity check reports "not our
+#      process" for a compositor that is running fine. Measured, and it had
+#      already produced a false DIED before it was understood
+#      (task2-evidence/m2-identity-cap-sys-nice.txt).
+#   2. The x11shim launcher's assert_socket_is_ours() reads the server's own
+#      /proc/<pid>/fd to prove the socket inode is held by our process. That
+#      directory is root-owned here, so THAT PROOF IS NOT AVAILABLE for KWin.
+#      What replaces it is weaker and is described as weaker: we generate the
+#      socket name, we prove it free before spawning, we pass it explicitly,
+#      and the cmdline of the process we hold carries it.
+#
+# So identity is a conjunction of what a non-dumpable process still exposes,
+# and it is stricter than a bare exe compare:
+#   1. STRUCTURE — the pid is the child of the dbus-run-session wrapper we
+#      forked (/proc/<pid>/stat field 4), or the pid we forked directly when
+#      an existing bus is being reused.
+#   2. NAME — /proc/<pid>/comm is the basename of the binary we launched
+#      (`kwin_wayland`, 12 chars, so comm's 15-char limit never truncates it).
+#   3. OUR OWN TOKEN — /proc/<pid>/cmdline carries THIS RUN's `-s <socket>`.
+#   4. PID-REUSE DEFENCE — /proc/<pid>/stat field 22 (starttime) captured at
+#      discovery and re-compared before every signal. exe would defend a
+#      recycled pid by naming the PROGRAM; starttime names the PROCESS
+#      INSTANCE, which is the stronger claim.
+# Never `pgrep -x kwin_wayland` for anything that signals (docs/traps.md #5):
+# a live desktop may be running its own.
+#
+# ---------------------------------------------------------------------------
+# D-BUS: dbus-run-session, never dbus-launch, and TERM THE CHILD
+# ---------------------------------------------------------------------------
+#
+# KWin wants a session bus (it is not fatal without one — measured, it
+# SURVIVED with an unreachable bus at the same idle floor, at a cost of two
+# lines about kglobalaccel — but half of KDE's plumbing is D-Bus and there is
+# no reason to run without one). `dbus-launch` is refused by project law: its
+# own man page says the daemon "will not be terminated automatically on
+# logout" and, for a text-mode session, "do not use dbus-launch". A
+# dbus-run-session bus runs for exactly as long as the program does.
+#
+# The branch: reuse $DBUS_SESSION_BUS_ADDRESS when it is already set, start a
+# private bus when it is not. NOTE what "not set" does NOT mean: libdbus falls
+# back to the well-known path $XDG_RUNTIME_DIR/bus, so on a systemd box with
+# an unexported address there IS a reachable bus and this launcher will still
+# start a private one. That is the better default rather than an oversight —
+# KWin activates xdg-desktop-portal, -gtk and gvfsd on whatever bus it has,
+# and on a private bus those die with the run, whereas on the user's real bus
+# they would outlive it and NOT be ours to reap.
+#
+# THE SESSION SHARES THAT BUS, and making it do so takes a trick. On the
+# private-bus path the address exists only inside dbus-run-session's own child,
+# and KWin's /proc/<pid>/environ is root-owned (below), so the launcher cannot
+# read it from the process. Instead dbus-run-session starts a one-line shell
+# that writes the address to a file beside our socket and then EXECS KWin — no
+# extra process survives, and the launcher exports what it read for the
+# session. Without it the two land on DIFFERENT buses, which was measured on
+# the first version of this file (compositor on the private bus, session on
+# none) and is the COMMON case on WSL, where a plain shell has no
+# DBUS_SESSION_BUS_ADDRESS to begin with.
+#
+# TRAP 12 HAS A THIRD HAT HERE. `( exec dbus-run-session -- kwin_wayland ) &`
+# does NOT make $! the compositor: dbus-run-session forks BOTH the daemon and
+# the program, so $! is a wrapper pid exactly like `timeout` in trap 12 and a
+# backgrounded function call in trap 22. And TERM to that wrapper ORPHANS BOTH
+# THE DAEMON AND KWIN TO PID 1, STILL RUNNING — measured, and it is exactly
+# the resident-daemon leak the project left dbus-launch to avoid. The correct
+# order, also measured: TERM THE CHILD; KWin exits, dbus-run-session notices,
+# reaps its own daemon and exits by itself. This launcher never signals the
+# wrapper.
+#
+# ---------------------------------------------------------------------------
+# QT_FORCE_STDERR_LOGGING=1, AND WHY IT IS NOT EXPORTED TO YOUR SESSION
+# ---------------------------------------------------------------------------
+#
+# Qt6 on Fedora sends KWin's messages to the SYSTEMD JOURNAL when it thinks
+# stderr has no console. The failure is not an empty log — it is worse. With
+# WAYLAND_DEBUG on, libwayland keeps the stream looking perfectly healthy
+# while every Qt line vanishes: measured at 3976 bytes / 50 lines / ZERO Qt
+# lines without the flag, with the cause of death and the socket announcement
+# both absent, against 4333 bytes / 55 lines with it
+# (task2-evidence/qt-logging-law.txt). THE LAW: never guard on log-non-empty;
+# guard on the presence of a line KWin is known to print.
+#
+# For a launcher the stake is the user's terminal: without this variable a KWin
+# that dies on startup dies WITHOUT PRINTING WHY where the user is looking.
+# So it is set — in KWIN'S OWN SUBSHELL ONLY, never exported to the session
+# command. Where the user's own Qt applications send their diagnostics is
+# their business, not this launcher's (positions #3/#4).
+#
+# ---------------------------------------------------------------------------
+# CONFIG: KConfig's XDG CASCADE — and YOUR kwinrc IS NEVER TOUCHED
+# ---------------------------------------------------------------------------
+#
+# KWin has no `source`/`include` directive, so the generated-snippet pattern
+# the other three families use cannot work. The mechanism is KConfig's XDG
+# cascade: a `kwinrc` in a directory named by $XDG_CONFIG_DIRS supplies keys,
+# YOUR $XDG_CONFIG_HOME/kwinrc overrides it, and dropping the directory from
+# $XDG_CONFIG_DIRS makes our keys vanish with no file of yours ever edited.
+#
+# So this launcher PREPENDS one directory to $XDG_CONFIG_DIRS and does nothing
+# else. It never reads, writes, moves or backs up your own kwinrc. Uninstall
+# is deleting one directory.
+#
+# When $XDG_CONFIG_DIRS is unset the XDG default is `/etc/xdg`, and that
+# default is spelled out explicitly below rather than left implicit: prepending
+# to an empty value and exporting just our own directory would DROP /etc/xdg
+# for every application started in this session, which is a system-wide
+# behaviour change nobody asked for.
+#
+# The file that directory must contain is plan Task 4's to write. Until it is
+# installed, this launcher says so and starts KWin with its own stock defaults
+# rather than prepending a directory with nothing in it.
+#
+# ---------------------------------------------------------------------------
+# WHAT KWIN LEAVES BEHIND (for the uninstall inventory, and for you)
+# ---------------------------------------------------------------------------
+#
+# Removed by this launcher, because it created them:
+#   $XDG_RUNTIME_DIR/<our socket> and <our socket>.lock — KWin does NOT remove
+#   its own socket on the death path (measured: after a connect-time fatal,
+#   both files survived the process), so the exit path sweeps exactly the one
+#   name this run generated, and only once our own KWin is gone.
+#   $XDG_RUNTIME_DIR/<our socket>.dbusaddr — the private bus' address, written
+#   only on the private-bus path, swept with the other two.
+#
+# NOT removed, because they are not ours to remove — and this is the honest
+# half of the "we never touch your kwinrc" promise:
+#   $XDG_CONFIG_HOME/kwinrc              KWin AUTHORS this itself, on its own,
+#   $XDG_CONFIG_HOME/kwinoutputconfig.json  carrying groups nobody in this
+#                                        project wrote ([Desktops], [Tiling],
+#                                        [Xwayland]) and a remembered output
+#                                        configuration. Measured
+#                                        (task2-evidence/med5-scratch-home-state.txt).
+# We never write those files; KWin does, the way KWin does on any machine. The
+# promise this family makes is that OUR keys live in OUR directory and yours
+# always win — not that running a compositor leaves your config directory
+# untouched. docs/install-wsl-kwin.md's uninstall inventory lists both.
+#
+# ---------------------------------------------------------------------------
+# DRY-RUN CONTRACT (WSLDESK_DRY_RUN=1)
+# ---------------------------------------------------------------------------
+#
+# Identical in shape to the other three launchers, because
+# tests/launcher-kwin-dryrun.sh parses it: every env var this would export is
+# printed to stdout as `EXPORT name=value`, every side effect as
+# `ACTION <description>`, diagnostics stay on stderr, nothing side-effectful
+# happens, exit 0. In particular a dry run creates NO socket, spawns nothing,
+# calls no PowerShell — and REMOVES NOTHING EITHER (family 6 shipped a bug
+# here: its cleanup ran `rm -f` on paths a dry run had never created).
+#
+# The DECISIONS still run for real, because a dry run that guessed would be
+# announcing an argv the real run would not use: the socket-name freeness check
+# reads $XDG_RUNTIME_DIR, and the config-directory check stats one path. Both
+# are reads.
+#
+# Precondition failures are refused identically in dry-run and real runs, for
+# the reason the sway launcher gives: a broken environment or a broken install
+# is not a side effect being simulated. Those are: no WAYLAND_DISPLAY, no
+# XDG_RUNTIME_DIR, a malformed WSLDESK_KWIN_GEOMETRY, a self-referential
+# session command or compositor binary, running inside a session this launcher
+# already started, and a socket name that is not free.
+#
+# ---------------------------------------------------------------------------
+# Env vars
+# ---------------------------------------------------------------------------
+#
+#   WSLDESK_KWIN_SESSION=<cmd>   session command when none is passed as an
+#                                argument (run with `bash -c`). With neither,
+#                                KWin comes up bare and this prints exactly
+#                                what to run against it.
+#   WSLDESK_KWIN_GEOMETRY=WxH    skip the Windows display-mode query and ask
+#                                KWin for this size instead (a request — see
+#                                ARGV IS A LAW).
+#   WSLDESK_MODE=WxH@Hz          shared vocabulary: skip the query, use this.
+#   WSLDESK_HOME=<dir>           where the .ps1 companions and our cascaded
+#                                config directory live (default
+#                                ${XDG_DATA_HOME:-~/.local/share}/wsl-desktop).
+#   WSLDESK_DRY_RUN=1            dry-run contract, see above.
+#
+# WSLDESK_SCALE is shared vocabulary with NO EFFECT here in v1, exactly as it
+# has none in the sway launcher. `kwin_wayland` does have a `--scale` option,
+# but v1 does not pass it: the sizing flags next to it were measured to have no
+# observable effect on the nested output at all, so a scale flag on top of them
+# is a wiring line nobody has watched take effect — and this family's own law
+# is that such a line does not ship. Set the scale in your own kwinrc if you
+# want one; measuring `--scale` is on the deferred list.
+#
+# WAYLAND_DISPLAY (rewritten to KWin's own socket for the session) and
+# DBUS_SESSION_BUS_ADDRESS (supplied by dbus-run-session) are Wayland's and
+# D-Bus's own names and have no WSLDESK_-prefixed aliases, the same treatment
+# DISPLAY and XAUTHORITY got in family 6.
+#
+# This launcher sets NO KWIN_*, NO AQ_*, NO HYPRLAND_* and NO WLR_* variable.
+# KWin auto-selects its compositing path from what the host advertises; there
+# is nothing to select and nothing to force. KWIN_WAYLAND_RENDER_DEVICE
+# belongs to the deferred v2 GPU patch series and must never appear on this
+# path. tests/launcher-kwin-dryrun.sh asserts all four namespaces are empty.
+#
+# Test-only hooks (tests/launcher-kwin-dryrun.sh; never for real use):
+#   WSLDESK_TEST_KWIN=<path>     the compositor binary to launch
+#
+# ---------------------------------------------------------------------------
+# STEP NUMBERING
+# ---------------------------------------------------------------------------
+#
+# The step<N>_ names below follow the plan's Task 3 step list, with the two
+# refusals the plan does not number (self-exec, nesting) run first because a
+# refusal that fires after a query or a spawn is a refusal that came too late:
+#
+#   plan step                      here
+#   1 require_wslg                 require_wslg (wsl-common.sh), called by main
+#   – (unnumbered)                 step0_refuse_nesting + step0_refuse_self_exec
+#   5 per-run socket name          step5_pick_socket — RUNS EARLY, see below
+#   2 XDG_CONFIG_DIRS prepend      step2_prepend_config_dir
+#   3 display mode -> W/H          step3_resolve_geometry
+#   4 window-restore handoff       schedule_window_restore (wsl-common.sh)
+#   6 dbus + kwin_wayland          step6_spawn_kwin
+#   7 session command              step7_run_session
+#
+# ONE DELIBERATE DEPARTURE from the plan's ordering, reported rather than made
+# quietly: the socket pick (its step 5) runs with the other preconditions
+# instead of after the window-restore handoff. The plan's order had a real
+# defect — step 4 BACKGROUNDS a PowerShell retry loop that is `disown`ed and
+# therefore outlives this shell, so a step-5 refusal exited leaving that loop
+# polling Windows for another half minute. Nothing this launcher starts may
+# outlive it, including on the refusal paths. Moving the pick also makes the
+# refusal silent on stdout, which is how every other precondition failure in
+# this family behaves.
+
+# ---------------------------------------------------------------------------
+# Shared plumbing
+# ---------------------------------------------------------------------------
+
+WSLDESK_LOG_TAG="kwin-wsl" # log()/err() prefix, read by wsl-common.sh
+
+WSLDESK_LAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+if [[ ! -r "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh" ]]; then
+  echo "[kwin-wsl] ERROR: wsl-common.sh is not next to this launcher (looked in '${WSLDESK_LAUNCHER_DIR}')." >&2
+  echo "[kwin-wsl] ERROR: the two files install together — install them into the same directory." >&2
+  exit 1
+fi
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=wsl-common.sh
+source "${WSLDESK_LAUNCHER_DIR}/wsl-common.sh"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+KWIN_BIN="${WSLDESK_TEST_KWIN:-/usr/bin/kwin_wayland}"
+
+# The directory prepended to XDG_CONFIG_DIRS, and the file inside it that makes
+# prepending worth anything. It lives under WSLDESK_HOME (resolved by
+# wsl-common.sh) so the whole install is one directory the user already knows
+# about, and so uninstall stays "delete that directory".
+KWIN_CONFIG_DIR="${WSLDESK_HOME}/kwin"
+KWIN_CONFIG_FILE="${KWIN_CONFIG_DIR}/kwinrc"
+
+# The XDG default when XDG_CONFIG_DIRS is unset (basedir spec). Spelled out
+# rather than implied — see the CONFIG section in the header.
+XDG_CONFIG_DIRS_DEFAULT="/etc/xdg"
+
+# The size asked of KWin when there is nothing to ask for: KWin's own computed
+# default per `kwin_wayland --help`, so the argv says out loud what would have
+# happened anyway rather than inventing a number.
+DEFAULT_GEOMETRY="1024x768"
+
+# KWin's nested toplevel title on the host, for the Windows-side window
+# restore/fullscreen handoff. Measured from KWin's own wire traffic on the rig
+# rather than read from source: set_title("KDE Wayland Compositor WL-0 — Press
+# right control key to grab pointer"), and a second title
+# ("KDE Wayland Compositor WL-0- Output disabled") on the same run — KWin
+# REWRITES this title at runtime, which is why the pattern stops at the stable
+# prefix. WL-0 is KWin's own name for its nested output.
+#
+# Every family needs its own pattern and getting it wrong is invisible until a
+# real Windows box: "aquamarine - WAYLAND-1" is Hyprland's, "wlroots - WL-1" is
+# sway's, and neither matches this.
+WINDOW_TITLE_PATTERN="KDE Wayland Compositor*"
+
+# Readiness and shutdown budgets, in 100ms ticks.
+READY_TICKS=100 # 10s for KWin's socket to appear
+TERM_TICKS=50   # 5s for it to honour a TERM before a KILL
+
+KWIN_SOCKET=""
+KWIN_SOCKET_PATH=""
+DBUS_ADDR_FILE=""
+KWIN_COMM=""
+KWIN_PID=""
+KWIN_STARTTIME=""
+WRAPPER_PID=""
+TRACKED_PID=""
+SESSION_PID=""
+SPAWNED=0
+
+# ---------------------------------------------------------------------------
+# Identity primitives (see IDENTITY LAW). Everything here reads only /proc
+# entries that stay readable on a non-dumpable process.
+# ---------------------------------------------------------------------------
+
+# cmdline_of <pid> — /proc/<pid>/cmdline space-delimited with a leading AND
+# trailing space, so a caller can match a whole argument with a " -flag value "
+# pattern and never half-match a longer one.
+cmdline_of() {
+  local pid="$1" raw
+  raw="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
+  printf ' %s ' "${raw}"
+}
+
+comm_of() {
+  local pid="$1"
+  cat "/proc/${pid}/comm" 2>/dev/null || true
+}
+
+# starttime_of <pid> — field 22 of /proc/<pid>/stat. Read with the comm field
+# stripped first: comm is parenthesised and may itself contain spaces, so
+# positional awk on the raw line is wrong for any process whose name has one.
+starttime_of() {
+  local pid="$1" raw
+  raw="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+  [[ -n "${raw}" ]] || return 0
+  printf '%s' "${raw#*) }" | awk '{print $20}'
+}
+
+# ppid_of <pid> — field 4 of /proc/<pid>/stat, same comm-stripping reason.
+ppid_of() {
+  local pid="$1" raw
+  raw="$(cat "/proc/${pid}/stat" 2>/dev/null || true)"
+  [[ -n "${raw}" ]] || return 0
+  printf '%s' "${raw#*) }" | awk '{print $2}'
+}
+
+is_our_kwin() {
+  local pid="$1"
+  [[ -n "${pid}" && -n "${KWIN_SOCKET}" && -n "${KWIN_COMM}" ]] || return 1
+  [[ -d "/proc/${pid}" ]] || return 1
+  [[ "$(comm_of "${pid}")" == "${KWIN_COMM}" ]] || return 1
+  # STRUCTURE: with a private bus KWin is the wrapper's child and must stay so.
+  # A direct child cannot be reparented while its parent lives, so this really
+  # does say "still the process we forked". Skipped when an existing bus is
+  # reused, where there is no wrapper and $! was KWin itself.
+  if [[ -n "${WRAPPER_PID}" ]]; then
+    [[ "$(ppid_of "${pid}")" == "${WRAPPER_PID}" ]] || return 1
+  fi
+  local cmd
+  cmd="$(cmdline_of "${pid}")"
+  [[ "${cmd}" == *" -s ${KWIN_SOCKET} "* ]] || return 1
+  if [[ -n "${KWIN_STARTTIME}" ]]; then
+    [[ "$(starttime_of "${pid}")" == "${KWIN_STARTTIME}" ]] || return 1
+  fi
+  return 0
+}
+
+# find_kwin_child <wrapper-pid> — the compositor under a dbus-run-session
+# wrapper. Walks /proc rather than shelling out to `ps`, for the reason the
+# x11shim launcher gives about /proc/net/unix: a minimal WSL rootfs is not
+# guaranteed to carry any particular userland tool, and the kernel's own files
+# are always there. comm is tested first because it rejects almost everything
+# with a single read.
+find_kwin_child() {
+  local wrapper="$1" p pid
+  for p in /proc/[0-9]*; do
+    pid="${p#/proc/}"
+    [[ "$(comm_of "${pid}")" == "${KWIN_COMM}" ]] || continue
+    [[ "$(ppid_of "${pid}")" == "${wrapper}" ]] || continue
+    printf '%s' "${pid}"
+    return 0
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Teardown — nothing this launcher started outlives it, and nothing it did not
+# start is ever signalled.
+# ---------------------------------------------------------------------------
+
+terminate_kwin() {
+  [[ -n "${KWIN_PID}" ]] || return 0
+  kill -0 "${KWIN_PID}" 2>/dev/null || return 0
+  if ! is_our_kwin "${KWIN_PID}"; then
+    err "not signalling pid=${KWIN_PID}: it no longer identity-checks as the compositor we started. Leaving it alone."
+    return 0
+  fi
+  log "stopping kwin_wayland on ${KWIN_SOCKET} (pid ${KWIN_PID})"
+  # THE CHILD, never the wrapper: TERM to dbus-run-session orphans both the
+  # daemon and the compositor to PID 1, still running (see the D-BUS section).
+  kill -TERM "${KWIN_PID}" 2>/dev/null || true
+  local waited=0
+  while kill -0 "${KWIN_PID}" 2>/dev/null && [[ "${waited}" -lt "${TERM_TICKS}" ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "${KWIN_PID}" 2>/dev/null; then
+    if is_our_kwin "${KWIN_PID}"; then
+      err "kwin_wayland ignored TERM for $((TERM_TICKS / 10))s — sending KILL to identity-checked pid=${KWIN_PID}"
+      kill -KILL "${KWIN_PID}" 2>/dev/null || true
+    else
+      err "post-TERM identity loss on pid=${KWIN_PID} — skipping KILL, leaving it alone."
+    fi
+  fi
+}
+
+# reap_wrapper — dbus-run-session exits on its own once its child is gone, and
+# takes its private bus with it. This only WAITS; signalling it is the thing
+# that orphans the daemon, so this function never does.
+reap_wrapper() {
+  [[ -n "${WRAPPER_PID}" ]] || return 0
+  local waited=0
+  while kill -0 "${WRAPPER_PID}" 2>/dev/null && [[ "${waited}" -lt 100 ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "${WRAPPER_PID}" 2>/dev/null; then
+    err "the dbus-run-session wrapper (pid ${WRAPPER_PID}) is still alive 10s after the compositor exited — its private bus may outlive this launcher. Recording that rather than signalling it, because a TERM here orphans the daemon instead of stopping it."
+  fi
+  wait "${WRAPPER_PID}" 2>/dev/null || true
+}
+
+# remove_own_kwin_socket — KWin does not clean up after itself on the death
+# path, so the one name THIS run generated gets swept. Three conditions, all
+# required: we actually spawned something, our own compositor is gone (a live
+# one's socket is not litter), and the file is ours.
+#
+# Note what is deliberately NOT reused here: the x11shim launcher first proves
+# nothing is still BOUND at the path by reading /proc/net/unix, because it may
+# be looking at a socket some foreign X server owns. This launcher is only ever
+# looking at a name it generated itself and handed to one child it tracks, so
+# "our compositor has exited" is a direct answer to the same question.
+remove_own_kwin_socket() {
+  [[ "${SPAWNED}" -eq 1 && -n "${KWIN_SOCKET_PATH}" ]] || return 0
+  if [[ -n "${KWIN_PID}" ]] && kill -0 "${KWIN_PID}" 2>/dev/null && is_our_kwin "${KWIN_PID}"; then
+    log "leaving ${KWIN_SOCKET_PATH} alone: our compositor is still running on it."
+    return 0
+  fi
+  local f
+  for f in "${KWIN_SOCKET_PATH}" "${KWIN_SOCKET_PATH}.lock" "${DBUS_ADDR_FILE}"; do
+    [[ -n "${f}" ]] || continue
+    [[ -e "${f}" ]] || continue
+    local owner
+    owner="$(stat -c '%u' -- "${f}" 2>/dev/null || echo -1)"
+    if [[ "${owner}" != "$(id -u)" ]]; then
+      log "leaving ${f} alone: it is owned by uid ${owner}, not us."
+      continue
+    fi
+    rm -f -- "${f}" || true
+    log "removed our own leftover ${f}"
+  done
+}
+
+cleanup() {
+  local ec=$?
+  trap - EXIT
+  terminate_kwin
+  reap_wrapper
+  # Guarded on SPAWNED, so a dry run's promise that nothing side-effectful
+  # happens is literally true rather than true-because-nothing-was-created:
+  # a dry run names the socket path it WOULD use, and must not go on to unlink
+  # that path either. `|| true` inside the removal, not decoration — under
+  # `set -e` a failing unlink in an exit trap would replace the launcher's real
+  # exit status with rm's, and losing the session's status to a tidy-up failure
+  # is worse than the leftover file.
+  remove_own_kwin_socket
+  exit "${ec}"
+}
+trap cleanup EXIT
+# Ctrl-C at the launcher is the documented way to stop a bare compositor, so it
+# must run the cleanup above rather than leaving a KWin behind.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Step 0: the two ways this can be pointed at itself
+# ---------------------------------------------------------------------------
+
+# Nesting. Inside a session this launcher started, WAYLAND_DISPLAY is our own
+# per-run socket name — running it again there would stack a second KWin inside
+# the first, one toplevel deep, and every window in it would be two compositors
+# away from WSLg.
+step0_refuse_nesting() {
+  if [[ "${WAYLAND_DISPLAY:-}" == wsl-kwin-* ]]; then
+    err "refusing to run inside a session this launcher already started (WAYLAND_DISPLAY=${WAYLAND_DISPLAY})."
+    err "That would nest a second kwin_wayland inside the first. Run your applications against the compositor you already have, or exit that session first."
+    exit 1
+  fi
+}
+
+# The shared guard from wsl-common.sh, called for BOTH things a user can
+# accidentally point back at this file: the session command and the compositor
+# binary. This is that helper's second caller.
+#
+# Deliberately NOT harmonized with the sway launcher's inline copy of the same
+# check: that one is mutation-tested behind a 60-check suite, re-pointing it
+# here would buy this plan nothing, and harmonizing the launchers is on the
+# deferred list on purpose (docs/traps.md #15 coda).
+step0_refuse_self_exec() {
+  local session_head=""
+  if [[ "${#SESSION_ARGV[@]}" -gt 0 ]]; then
+    session_head="${SESSION_ARGV[0]}"
+  elif [[ -n "${WSLDESK_KWIN_SESSION:-}" ]]; then
+    # First word only. A command string that starts with env assignments
+    # (`FOO=1 app`) resolves to nothing here and is simply not caught — this
+    # guard is aimed at the obvious mistake, not at parsing shell.
+    read -r session_head _ <<<"${WSLDESK_KWIN_SESSION}"
+  fi
+  [[ -n "${session_head}" ]] && refuse_self_exec "${session_head}" "as the session command"
+  refuse_self_exec "${KWIN_BIN}" "as the compositor binary"
+}
+
+# ---------------------------------------------------------------------------
+# Step 2: prepend our cascaded-config directory to XDG_CONFIG_DIRS
+# ---------------------------------------------------------------------------
+
+# The whole config mechanism, in four lines of shell, because KConfig does the
+# rest. See the CONFIG section in the header for why this is a cascade rather
+# than a generated snippet, and why an absent file means we prepend nothing.
+step2_prepend_config_dir() {
+  if [[ ! -r "${KWIN_CONFIG_FILE}" ]]; then
+    err "cascaded config: ${KWIN_CONFIG_FILE} is not installed — starting KWin with its own stock defaults."
+    err "Nothing is broken by this; you lose the WSL wiring that file carries (see docs/install-wsl-kwin.md), not the session."
+    err "Not prepending ${KWIN_CONFIG_DIR} to XDG_CONFIG_DIRS: a directory with no kwinrc in it changes nothing except every application's config search path."
+    return 0
+  fi
+
+  # The default is spelled out when the variable is unset: exporting our
+  # directory alone would silently drop /etc/xdg for everything started in this
+  # session.
+  local rest="${XDG_CONFIG_DIRS:-${XDG_CONFIG_DIRS_DEFAULT}}"
+  set_env XDG_CONFIG_DIRS "${KWIN_CONFIG_DIR}:${rest}"
+  log "cascaded config: ${KWIN_CONFIG_DIR} prepended to XDG_CONFIG_DIRS (your own \$XDG_CONFIG_HOME/kwinrc still wins over it, and is never read or written by this launcher)."
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: the size to ask KWin for
+# ---------------------------------------------------------------------------
+
+# WSLDESK_KWIN_GEOMETRY short-circuits the Windows query entirely — there is
+# nothing to ask the host when the answer has already been given, and skipping
+# it removes a failure mode (no powershell.exe) from a run that does not need
+# it.
+RESULT_WIDTH=""
+RESULT_HEIGHT=""
+
+step3_resolve_geometry() {
+  local geometry
+  if [[ -n "${WSLDESK_KWIN_GEOMETRY:-}" ]]; then
+    geometry="${WSLDESK_KWIN_GEOMETRY}"
+    if [[ ! "${geometry}" =~ ^[0-9]+x[0-9]+$ ]]; then
+      err "WSLDESK_KWIN_GEOMETRY='${geometry}' is not in WxH form (no refresh rate: --width/--height take pixels and nothing else — WSLDESK_MODE is the one that takes WxH@Hz)."
+      exit 1
+    fi
+    log "geometry: WSLDESK_KWIN_GEOMETRY=${geometry} — skipping the Windows display-mode query."
+  else
+    query_display_mode
+    # WxH@Hz in, WxH out. The refresh rate has nowhere to go here: KWin's
+    # nested output takes a size in pixels and gets its timing from the host.
+    geometry="${RESULT_MODE%@*}"
+    if [[ ! "${geometry}" =~ ^[0-9]+x[0-9]+$ ]]; then
+      err "the display-mode query answered '${RESULT_MODE}', which has no WxH in it."
+      exit 1
+    fi
+    log "geometry: asking for ${geometry} (host reports ${RESULT_MODE}; the refresh rate is not a KWin argument)."
+  fi
+  RESULT_WIDTH="${geometry%x*}"
+  RESULT_HEIGHT="${geometry#*x}"
+  # Said once, here, because it is the single most misreadable thing about this
+  # launcher's argv: this is what we ASK for, not what we get.
+  log "geometry: --width/--height are a request — KWin's nested output is an xdg_toplevel and the host's configure() has the last word (measured: three different requests, one identical nested size)."
+}
+
+# ---------------------------------------------------------------------------
+# Step 5: this run's socket name, proved free
+# ---------------------------------------------------------------------------
+
+# Generated, never KWin's `wayland-0` default, and never guessed twice: if the
+# name is taken this refuses rather than walking up to the next one. Walking up
+# is how a launcher ends up next to a live desktop's namespace, and the plan
+# asks for a refusal in those words.
+#
+# The taken case is real rather than theoretical, because KWin leaks its socket
+# and lock on the death path: a crashed earlier run whose pid this one happens
+# to reuse leaves exactly these two files behind. Neither is removed here —
+# a socket that exists may still be SERVED, and unlinking a live one is the
+# takeover class family 6 measured. The message names both files so the user
+# can decide.
+step5_pick_socket() {
+  KWIN_SOCKET="wsl-kwin-$$"
+  KWIN_SOCKET_PATH="${XDG_RUNTIME_DIR}/${KWIN_SOCKET}"
+  # Beside the socket, sharing its per-run name, so the exit path sweeps one
+  # family of names and nothing else. Only ever written on the private-bus
+  # path (see step6), and never in a dry run.
+  DBUS_ADDR_FILE="${KWIN_SOCKET_PATH}.dbusaddr"
+
+  local taken=""
+  [[ -e "${KWIN_SOCKET_PATH}" ]] && taken="${KWIN_SOCKET_PATH}"
+  [[ -e "${KWIN_SOCKET_PATH}.lock" ]] && taken="${taken:+${taken} and }${KWIN_SOCKET_PATH}.lock"
+  if [[ -n "${taken}" ]]; then
+    err "the per-run socket name this launcher would use is already taken: ${taken}"
+    err "Refusing to pick another name: walking up to the next free one is how a launcher lands next to a live session's sockets."
+    err "If nothing is serving it (a previous run that crashed leaves both files behind — KWin does not remove its own socket when it dies), remove them and start again."
+    exit 1
+  fi
+  log "socket: KWin will serve ${KWIN_SOCKET} (never its own 'wayland-0' default), and that name is this run's identity token."
+}
+
+# ---------------------------------------------------------------------------
+# Step 6: the compositor
+# ---------------------------------------------------------------------------
+
+step6_spawn_kwin() {
+  local host="$1"
+  local -a kwin_argv=(
+    --wayland-display "${host}"
+    -s "${KWIN_SOCKET}"
+    --width "${RESULT_WIDTH}"
+    --height "${RESULT_HEIGHT}"
+  )
+
+  local reuse_bus=0
+  [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && reuse_bus=1
+
+  # The name /proc/<pid>/comm will carry, resolved from what we are actually
+  # about to launch rather than hardcoded — and resolved BEFORE the dry-run
+  # branch, so a dry run announces the identity check it would really make
+  # rather than the one the default binary would have produced.
+  KWIN_COMM="$(basename -- "${KWIN_BIN}")"
+  KWIN_COMM="${KWIN_COMM:0:15}" # comm is truncated to 15 chars by the kernel
+
+  if is_dry_run; then
+    if [[ "${reuse_bus}" -eq 1 ]]; then
+      announce_action "spawn ${KWIN_BIN} ${kwin_argv[*]} (QT_FORCE_STDERR_LOGGING=1 in its environment; no compositor env var of any kind) on the session bus already at DBUS_SESSION_BUS_ADDRESS"
+    else
+      announce_action "spawn dbus-run-session -- ${KWIN_BIN} ${kwin_argv[*]} (QT_FORCE_STDERR_LOGGING=1 in its environment; no compositor env var of any kind), private bus, dies with the run"
+      # The value cannot be known before the bus exists, so this is an ACTION
+      # rather than an EXPORT line: a dry run must not invent an address.
+      announce_action "once that private bus is up: read its address back from ${DBUS_ADDR_FILE} and export DBUS_SESSION_BUS_ADDRESS for the session, so the session and the compositor share ONE bus"
+    fi
+    announce_action "wait up to $((READY_TICKS / 10))s for ${KWIN_SOCKET_PATH} to appear, then re-check the identity conjunction (comm ${KWIN_COMM} + our own -s ${KWIN_SOCKET} + starttime)"
+    return 0
+  fi
+
+  if [[ ! -x "${KWIN_BIN}" ]]; then
+    err "${KWIN_BIN} is not there or not executable — install your distro's KWin package (Fedora: sudo dnf install kwin, and note it is 'kwin', not 'kwin-wayland')."
+    exit 1
+  fi
+  if [[ "${reuse_bus}" -eq 1 ]]; then
+    log "D-Bus: reusing the session bus already at DBUS_SESSION_BUS_ADDRESS (no second bus is started)"
+  else
+    if ! command -v dbus-run-session >/dev/null 2>&1; then
+      err "dbus-run-session is not on PATH and DBUS_SESSION_BUS_ADDRESS is not set — install your distro's dbus package (Fedora: dbus-daemon)."
+      err "KWin is not fatal without a session bus, but it loses global shortcuts and every other D-Bus service, so this refuses rather than starting a half-wired session."
+      exit 1
+    fi
+    log "D-Bus: no DBUS_SESSION_BUS_ADDRESS in this environment — starting a private bus with dbus-run-session, which exits with the compositor and leaves nothing resident."
+  fi
+
+  log "starting ${KWIN_BIN} ${kwin_argv[*]}"
+  SPAWNED=1
+  # KWin's own stdout/stderr are INHERITED, straight to the user's terminal:
+  # this is a session launcher, and a compositor that dies must say why where
+  # the person who started it is looking. QT_FORCE_STDERR_LOGGING is what makes
+  # that true at all (see the QT section in the header).
+  #
+  # The two exports below are deliberately scoped to this subshell and never
+  # read back in the parent, which is what SC2030/SC2031 warn about. Setting
+  # WAYLAND_DISPLAY here is redundant TODAY — the parent's value is still the
+  # host's at this point — and it is written out anyway so that which
+  # compositor KWin connects to never depends on the order of the steps above
+  # it.
+  # shellcheck disable=SC2030
+  (
+    export QT_FORCE_STDERR_LOGGING=1
+    export WAYLAND_DISPLAY="${host}"
+    unset DISPLAY
+    if [[ "${reuse_bus}" -eq 1 ]]; then
+      exec "${KWIN_BIN}" "${kwin_argv[@]}"
+    else
+      # The inner shell writes the private bus' address where the launcher can
+      # read it and then EXECS the compositor, so it leaves no extra process
+      # behind and the pid resolved below is still KWin's own. This is the ONLY
+      # way to learn that address: KWin's /proc/<pid>/environ is root-owned
+      # (see IDENTITY LAW), so the obvious "read it out of the child's
+      # environment" does not work here. Same trick, and the same reason, as
+      # tools/parity-rig/run-kwin.sh.
+      #
+      # shellcheck disable=SC2016 # single quotes are REQUIRED: the address is
+      # expanded by the inner shell dbus-run-session starts, where the variable
+      # exists, not by this one, where it does not.
+      exec dbus-run-session -- bash -c \
+        'printf "%s" "${DBUS_SESSION_BUS_ADDRESS}" >"$1"; shift; exec "$@"' \
+        _ "${DBUS_ADDR_FILE}" "${KWIN_BIN}" "${kwin_argv[@]}"
+    fi
+  ) &
+  TRACKED_PID=$!
+
+  # Resolve the compositor's own pid. With a private bus $! is the
+  # dbus-run-session WRAPPER and KWin is its child (trap 12's third hat);
+  # reusing a bus, the subshell exec'd KWin directly and $! IS the compositor.
+  local waited=0
+  if [[ "${reuse_bus}" -eq 1 ]]; then
+    WRAPPER_PID=""
+    while [[ "${waited}" -lt "${READY_TICKS}" ]]; do
+      if [[ "$(comm_of "${TRACKED_PID}")" == "${KWIN_COMM}" ]]; then
+        KWIN_PID="${TRACKED_PID}"
+        break
+      fi
+      kill -0 "${TRACKED_PID}" 2>/dev/null || break
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+  else
+    WRAPPER_PID="${TRACKED_PID}"
+    while [[ "${waited}" -lt "${READY_TICKS}" ]]; do
+      if KWIN_PID="$(find_kwin_child "${WRAPPER_PID}")" && [[ -n "${KWIN_PID}" ]]; then
+        break
+      fi
+      KWIN_PID=""
+      kill -0 "${WRAPPER_PID}" 2>/dev/null || break
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+  fi
+
+  if [[ -z "${KWIN_PID}" ]]; then
+    err "kwin_wayland never appeared — it died during startup, or never started. Its own output is above this line."
+    exit 1
+  fi
+  KWIN_STARTTIME="$(starttime_of "${KWIN_PID}")"
+
+  if ! is_our_kwin "${KWIN_PID}"; then
+    err "pid ${KWIN_PID} does not identity-check as the compositor we started (comm ${KWIN_COMM}, our own -s ${KWIN_SOCKET}, starttime ${KWIN_STARTTIME})."
+    err "Nothing will be signalled: read /proc/${KWIN_PID}/cmdline and decide for yourself what that process is."
+    exit 1
+  fi
+  log "kwin_wayland pid=${KWIN_PID}${WRAPPER_PID:+ (child of the dbus-run-session wrapper ${WRAPPER_PID}, which is never signalled)} starttime=${KWIN_STARTTIME}"
+
+  # Readiness, such as it is. The socket appearing is NOT proof the compositor
+  # works — KWin binds and announces its socket before it checks the host's
+  # globals, so on a host it cannot use it gets this far and then dies. That is
+  # why the identity conjunction is re-checked after the wait rather than
+  # before it.
+  waited=0
+  while [[ "${waited}" -lt "${READY_TICKS}" ]]; do
+    [[ -S "${KWIN_SOCKET_PATH}" ]] && break
+    kill -0 "${KWIN_PID}" 2>/dev/null || break
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if [[ ! -S "${KWIN_SOCKET_PATH}" ]]; then
+    if kill -0 "${KWIN_PID}" 2>/dev/null; then
+      err "kwin_wayland did not create ${KWIN_SOCKET_PATH} within $((READY_TICKS / 10))s — giving up and stopping it."
+    else
+      err "kwin_wayland exited before it created its socket. Its own error output is above this line."
+    fi
+    exit 1
+  fi
+  if ! is_our_kwin "${KWIN_PID}"; then
+    err "kwin_wayland stopped identity-checking between startup and readiness (pid ${KWIN_PID}) — refusing to hand a session a socket we can no longer vouch for. Nothing is being signalled."
+    exit 1
+  fi
+  # The session must share the compositor's bus, and on the private-bus path
+  # that address exists nowhere the launcher can see except the file the inner
+  # shell wrote. Without this the two end up on DIFFERENT buses — measured, in
+  # the first version of this launcher: the compositor had dbus-run-session's
+  # private bus and the session had no DBUS_SESSION_BUS_ADDRESS at all, so a
+  # KDE application in the session could not reach KWin. That is the COMMON
+  # case on WSL rather than an exotic one, because a plain WSL shell usually
+  # has no session bus address exported.
+  if [[ "${reuse_bus}" -eq 0 ]]; then
+    local addr="" awaited=0
+    while [[ "${awaited}" -lt "${READY_TICKS}" ]]; do
+      [[ -s "${DBUS_ADDR_FILE}" ]] && addr="$(cat -- "${DBUS_ADDR_FILE}" 2>/dev/null || true)"
+      [[ -n "${addr}" ]] && break
+      kill -0 "${KWIN_PID}" 2>/dev/null || break
+      sleep 0.1
+      awaited=$((awaited + 1))
+    done
+    if [[ -n "${addr}" ]]; then
+      set_env DBUS_SESSION_BUS_ADDRESS "${addr}"
+      log "D-Bus: the session shares the compositor's private bus (${addr})"
+    else
+      # Not fatal, and deliberately so: KWin is NOT fatal without a session bus
+      # (measured — it survives, at the cost of kglobalaccel), and a session
+      # that starts on the wrong bus is a nuisance where a session that refuses
+      # to start is a broken desktop. Loud, though: this is exactly the kind of
+      # wrong answer that is invisible until something in the session quietly
+      # fails to talk to the compositor.
+      err "could not read the private bus' address back from ${DBUS_ADDR_FILE} — the session will NOT share the compositor's bus."
+      err "Nothing is broken by itself, but applications in the session cannot reach KWin over D-Bus. Report this: it means dbus-run-session started differently than measured."
+    fi
+  fi
+
+  log "kwin_wayland is up and serving ${KWIN_SOCKET_PATH}"
+}
+
+# ---------------------------------------------------------------------------
+# Step 7: the session command, SUPERVISED
+# ---------------------------------------------------------------------------
+
+# Supervised rather than handed to `--exit-with-session`, and the reasoning is
+# measured — see THE SESSION HAND-OFF in the header.
+step7_run_session() {
+  if [[ "${#SESSION_ARGV[@]}" -eq 0 && -z "${WSLDESK_KWIN_SESSION:-}" ]]; then
+    if is_dry_run; then
+      announce_action "no session command: leave the compositor up and print how to reach it"
+      announce_action "on Ctrl-C: TERM the identity-checked kwin_wayland (never the dbus-run-session wrapper), then remove ${KWIN_SOCKET_PATH}{,.lock} if KWin left them behind"
+      return 0
+    fi
+    log "no session command given — kwin_wayland stays up until you interrupt this launcher (Ctrl-C)."
+    log "Run applications inside it with:"
+    log "  WAYLAND_DISPLAY=${KWIN_SOCKET} <your app>"
+    log "(that is KWin's own socket, not WSLg's — your existing session keeps its own.)"
+    local rc=0
+    if wait "${TRACKED_PID}"; then rc=0; else rc=$?; fi
+    log "kwin_wayland exited with status ${rc}."
+    return 0
+  fi
+
+  local -a cmd=()
+  if [[ "${#SESSION_ARGV[@]}" -gt 0 ]]; then
+    cmd=("${SESSION_ARGV[@]}")
+  else
+    # A command STRING needs a shell; an argv from our own command line does
+    # not, and does not get one. This is also the half that KWin's own
+    # --exit-with-session splitter cannot do: `FOO=1 app` is ordinary shell
+    # here and silently starts nothing there.
+    cmd=(bash -c "${WSLDESK_KWIN_SESSION}")
+  fi
+
+  if is_dry_run; then
+    announce_action "run the session command as a supervised child: ${cmd[*]}"
+    announce_action "when it exits: TERM the identity-checked kwin_wayland (comm + our own -s ${KWIN_SOCKET} + starttime), never the dbus-run-session wrapper, then remove ${KWIN_SOCKET_PATH}{,.lock} if KWin left them behind"
+    return 0
+  fi
+
+  log "session: ${cmd[*]}"
+  "${cmd[@]}" &
+  SESSION_PID=$!
+  local rc=0
+  if wait "${SESSION_PID}"; then rc=0; else rc=$?; fi
+  SESSION_PID=""
+  log "session command exited with status ${rc} — stopping the compositor."
+  return "${rc}"
+}
+
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat >&2 <<EOF
+Usage: kwin-wsl [--] [session command ...]
+
+Starts a nested, unpatched kwin_wayland inside the WSLg session you are already
+in, on its own private Wayland socket, and runs the session command inside it.
+With no command, WSLDESK_KWIN_SESSION is used; with neither, the compositor
+comes up bare and this prints what to run against it.
+
+  WSLDESK_KWIN_SESSION=<cmd>   session command when none is given here
+  WSLDESK_KWIN_GEOMETRY=WxH    size to ask KWin for (default: the Windows
+                               primary display's mode, else ${DEFAULT_GEOMETRY})
+  WSLDESK_DRY_RUN=1            print what would happen; do nothing
+EOF
+  exit 1
+}
+
+SESSION_ARGV=()
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help) usage ;;
+      --)
+        shift
+        break
+        ;;
+      -*) usage ;;
+      *) break ;;
+    esac
+  done
+  SESSION_ARGV=("$@")
+
+  require_wslg
+
+  step0_refuse_nesting
+  step0_refuse_self_exec
+
+  if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    err "XDG_RUNTIME_DIR is not set — there is nowhere to put this session's Wayland socket."
+    err "Every Wayland session has one (your WAYLAND_DISPLAY socket lives in it); if you are constructing an environment by hand, set it."
+    exit 1
+  fi
+
+  # Captured before anything rewrites it: this is WSLg's socket, the host KWin
+  # nests inside, and the session below gets KWin's own instead.
+  # shellcheck disable=SC2031 # reads the PARENT's value; the only other writer
+  # is the compositor's own subshell, which cannot affect this one.
+  local host="${WAYLAND_DISPLAY}"
+
+  # The plan numbers the socket pick step 5, after the config, geometry and
+  # window-restore steps. It runs HERE instead, with the other preconditions,
+  # and the reason is a real defect the first ordering had: step 4 BACKGROUNDS
+  # a PowerShell retry loop that outlives this shell (`disown`), so a step-5
+  # refusal left a disowned loop polling Windows for half a minute after the
+  # launcher had already given up. A refusal must not be able to leave anything
+  # running. Picking the name is a pure read either way, and refusing before
+  # the first EXPORT line also makes the refusal silent on stdout, exactly like
+  # every other precondition failure in this family.
+  step5_pick_socket
+
+  step2_prepend_config_dir
+  step3_resolve_geometry
+  schedule_window_restore "${WINDOW_TITLE_PATTERN}"
+  step6_spawn_kwin "${host}"
+
+  # The session's view of the world: KWin's socket, not WSLg's. Wayland's own
+  # variable name, exported for the session command and everything it starts —
+  # there is no WSLDESK_-prefixed alias for it, the same treatment DISPLAY and
+  # XAUTHORITY get in family 6.
+  set_env WAYLAND_DISPLAY "${KWIN_SOCKET}"
+  log "your WSLg session is untouched: it keeps WAYLAND_DISPLAY=${host}, and only the session started here sees ${KWIN_SOCKET}."
+  # DISPLAY is deliberately left exactly as it was. v1 runs no Xwayland inside
+  # KWin (see ARGV IS A LAW), so an X11 application started in this session
+  # reaches your OUTER session's X server, not one of ours — which is a
+  # surprise worth one line rather than a policy worth imposing.
+  if [[ -n "${DISPLAY:-}" ]]; then
+    log "note: X11 applications started in this session still reach DISPLAY=${DISPLAY} — your outer session's X server. v1 runs no Xwayland inside KWin."
+  fi
+
+  step7_run_session
+}
+
+main "$@"
