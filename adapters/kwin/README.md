@@ -19,8 +19,10 @@ arrived at independently, and it is why v1 needs no compositor patch.
 
 Unlike sway, **nothing needs selecting**. wlroots defaults to GLES and needs
 `WLR_RENDERER=pixman`; KWin auto-selects per `supportedCompositors()`, so the
-v1 launcher exports **no compositor environment variable at all** — no
-`KWIN_*`, no `AQ_*`, no `HYPRLAND_*`, no `WLR_*`.
+v1 launcher is specified to export **no compositor environment variable at
+all** — no `KWIN_*`, no `AQ_*`, no `HYPRLAND_*`, no `WLR_*`. That launcher
+does not exist yet (plan Task 3), and its dry-run suite is where the
+four-empty-namespaces claim becomes an assertion instead of a design note.
 
 ## Status: v1 in progress — nothing here has been verified yet
 
@@ -104,7 +106,9 @@ the sealed host-stack count stays at 21.
   independently. Recorded in
   [`docs/upstream-versions.md`](../../docs/upstream-versions.md). The install
   is **one** command, `sudo dnf install kwin`, and nothing else in this family
-  needs root: a 24-package, 47 MiB transaction that pulls `kwin-common`,
+  needs root: a 24-package transaction, **14 MiB to download and 47 MiB of
+  disk once installed** (dnf reports both, and they are not the same number),
+  pulling `kwin-common`,
   `kwin-libs`, `kglobalacceld`, `kscreenlocker`, `libkscreen`
   (→ `kscreen-doctor`), `kwayland`, `libplasma` and `qt6-qttools` (→ `qdbus`)
   — and **not** `plasma-workspace`, which is the standalone scope showing up
@@ -146,11 +150,15 @@ the sealed host-stack count stays at 21.
   `kwinrc` in a directory named by `XDG_CONFIG_DIRS` supplies keys, the
   user's own `$XDG_CONFIG_HOME/kwinrc` **overrides** it, and dropping the
   directory from `XDG_CONFIG_DIRS` makes our keys vanish with no file ever
-  edited. So we ship a `kwinrc` in our own directory, the launcher prepends
+  edited. The design that follows from it, none of which is built yet: we
+  **will** ship a `kwinrc` in our own directory, the launcher **will** prepend
   that directory to `XDG_CONFIG_DIRS`, your file always wins, and uninstall
-  is deleting one directory. That is the position-#1 promise made mechanical.
-  It is still a `kreadconfig6` measurement rather than proof of what KWin
-  itself reads; plan Task 4 re-derives it against a running `kwin_wayland`.
+  **will be** deleting one directory. That is the position-#1 promise made
+  mechanical — as a specification for plan Task 4, not as something you can
+  install today. The cascade behaviour itself is measured; what is unbuilt is
+  the file and the launcher that use it. It is also still a `kreadconfig6`
+  measurement rather than proof of what KWin itself reads; Task 4 re-derives
+  it against a running `kwin_wayland`.
   Transcript:
   `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/kconfig-cascade-probe.txt`
   (that directory is gitignored by design, so it is local to the machine the
@@ -169,17 +177,22 @@ the sealed host-stack count stays at 21.
   `dbus-launch(1)` says so itself ("dbus-launch will exit, and dbus-daemon
   will not be terminated automatically on logout", and, for a text-mode
   session, "do not use dbus-launch"). Nothing resident without an explicit
-  act is a project law, so the launcher uses `dbus-run-session`, whose own
-  man page promises the bus "will run for as long as the program does, after
-  which it will terminate" — and reuses an existing `$DBUS_SESSION_BUS_ADDRESS`
-  rather than nesting a second bus.
+  act is a project law, so the launcher **will** use `dbus-run-session`, whose
+  own man page promises the bus "will run for as long as the program does,
+  after which it will terminate", and **will** reuse an existing
+  `$DBUS_SESSION_BUS_ADDRESS` rather than nesting a second bus. Both halves
+  are plan Task 3's to build; the man-page properties behind them are quoted
+  from the installed pages.
 - **Two sockets, and the one that bites is the one you forget.**
   `kwin_wayland` has a `--wayland-display` (the host it connects to) and a
-  `--socket` (the one its **own** embedded compositor serves). Left alone,
-  KWin names its own socket `wayland-0` and walks up from there, which can
-  collide with a live desktop session's socket. The launcher always passes an
-  explicit per-run socket name, never lets KWin auto-pick, and that name
-  doubles as the cmdline discriminator for identity-resolved kills.
+  `--socket` (the one its **own** embedded compositor serves). Its own help
+  text says the second one "If not set `wayland-0` is used", so left alone it
+  lands on a name a live desktop session may already hold. What it does when
+  that name is taken — walk up, fail, or something else — has **not** been
+  measured here, and the rule does not depend on knowing: the launcher will
+  always pass an explicit per-run socket name and never let KWin pick, so the
+  collision question never arises. That name is also specified to double as
+  the cmdline discriminator for identity-resolved kills.
 
 **What v1 will consist of, once the remaining tasks land** — none of these
 files exist yet, and this list is a forward reference on purpose:
@@ -274,13 +287,16 @@ launchers, dry-run suites or e2e suites onto shared machinery.
 ## What this adapter does not ship
 
 No panel, no `plasmashell`, no theme, no wallpaper, no keybind rice, no
-terminal, and nothing resident. What you see is KWin's own stock default plus
-our WSL wiring. The shipped `kwinrc` may set **only** load-bearing wiring, every
-key in it has to be defensible as machinery rather than taste, and the file
-carries the justification per key — position #4 applied literally, the same way
-the three existing config packs already conform. Choosing and installing a
-session command is your job, and the launcher prints exactly what to run and
-which `WAYLAND_DISPLAY` to run it with when you name none.
+terminal, and nothing resident. What you will see is KWin's own stock default
+plus our WSL wiring. The `kwinrc` this family ships **will** set only
+load-bearing wiring, every key in it **will have to** be defensible as
+machinery rather than taste, and the file **will** carry the justification per
+key — position #4 applied literally, the same way the three existing config
+packs already conform. That file does not exist yet; plan Task 4 writes it
+under exactly those constraints and checks the zero-appearance-keys rule
+mechanically. Choosing and installing a session command will be your job, and
+the launcher is specified to print exactly what to run and which
+`WAYLAND_DISPLAY` to run it with when you name none.
 
 ## Credit and differentiation: Plow (`phil-gg/configure-wsl2`)
 

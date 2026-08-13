@@ -893,12 +893,12 @@ ordering makes sense.
    (env vars per §5), keymap installation path (§5's XKB-data-tree finding
    — budget real setup cost here, not just a config line), output sizing
    via `kscreen-doctor` (§5), `run-kwin.sh` hardened to `e2e.sh`-equivalent
-   rigor.
+   rigor. If full-Plasma scope is chosen, this task also covers the
+   systemd-unit/D-Bus session bring-up (§4).
    *(Correction, 2026-08-13, kwin v1 Task 1: the system XKB data tree needs
    root and is forbidden by position #1 — the per-user include path, option
    (d), is the one to budget. See §5's correction block. `kscreen-doctor` is
-   deferred: v1 sizes the output with `--width`/`--height` at launch.)* If full-Plasma scope is chosen, this task also covers the
-   systemd-unit/D-Bus session bring-up (§4).
+   deferred: v1 sizes the output with `--width`/`--height` at launch.)*
 5. **GPU path — render-device override + compositor-gating relaxation
    (§0 steps 1-2).** Small, testable independent of the presentation patch.
 6. **GPU path — shm staging presentation in `importBuffer()` (§0 step 3).**

@@ -51,8 +51,9 @@ the family's one `sudo dnf install kwin`. Two packaging facts that hold
 regardless: install `kwin`, **never** `kwin-wayland` (the separate subpackage
 survives only at the stale `6.3.4` in the base `fedora` repo, and only
 resolves correctly today because `kwin` 6.6.4 carries
-`Obsoletes: kwin-wayland < 6.3.90`), and the transaction is 24 packages / 47
-MiB that does not include `plasma-workspace`.
+`Obsoletes: kwin-wayland < 6.3.90`), and the transaction is 24 packages —
+**14 MiB to download, 47 MiB on disk once installed** — that does not include
+`plasma-workspace`.
 
 The x11shim adapter needs no version floor to state: every flag it uses
 (`-displayfd`, `-shm`, `-noreset`, `-geometry`, `-auth`) is
