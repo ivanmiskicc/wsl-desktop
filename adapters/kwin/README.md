@@ -19,23 +19,30 @@ arrived at independently, and it is why v1 needs no compositor patch.
 
 Unlike sway, **nothing needs selecting**. wlroots defaults to GLES and needs
 `WLR_RENDERER=pixman`; KWin auto-selects per `supportedCompositors()`, so the
-v1 launcher is specified to export **no compositor environment variable at
-all** — no `KWIN_*`, no `AQ_*`, no `HYPRLAND_*`, no `WLR_*`. That launcher
-does not exist yet (plan Task 3), and its dry-run suite is where the
-four-empty-namespaces claim becomes an assertion instead of a design note.
+v1 launcher exports **no compositor environment variable at all** — no
+`KWIN_*`, no `AQ_*`, no `HYPRLAND_*`, no `WLR_*`. That is an assertion rather
+than a design note: `tests/launcher-kwin-dryrun.sh` checks all four namespaces
+are empty, and the e2e suite reads the compositing path back out of KWin's own
+D-Bus (`Compositing Type: QPainter`).
 
-## Status: v1 in progress — nothing here has been verified yet
+## Status: v1 shipped, rig-verified, not WSLg-verified
 
-v1 is being built against
-[`docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md`](../../docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md),
-and **Task 1 of 6 is the only one done**. At the time of writing, `kwin` is
-not installed on the development machine, `kwin_wayland` has never been run
-here, and there is no rig result for this family — the other three families'
-numbers in [`docs/verification.md`](../../docs/verification.md) §1/§9/§11 have
-no counterpart yet. Every "will" and "expected to" below is a prediction from
-source reading, not a measurement, and is written that way deliberately.
-The claims that must be measured before they can be believed are the whole
-content of plan Tasks 2, 4 and 5.
+v1 was built against
+[`docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md`](../../docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md)
+and all six tasks are done. The family's own suite is **28 PASS + 0 XFAIL**
+([`docs/verification.md`](../../docs/verification.md) §13), against
+`kwin-6.6.4-2.fc42` installed on the development machine, with the three
+sibling suites still green in the same battery.
+
+Two limits carry the same weight as that number. The rig reproduces WSLg's
+*protocol surface* — no dmabuf, `wl_shm`-only — and is not WSLg: **no part of
+this family has run on a real Windows host**, and §14 is the itemized list of
+what that leaves open, including every Windows-side claim. And the host this
+family needs (KWin requires `wl_seat` at connect time) advertises that seat
+with `capabilities(0)`, so **no keystroke has ever reached KWin here**: the
+keymap KWin serves its clients is measured end to end, the keypress is not.
+Anything below that reads as a prediction rather than a measurement is marked
+as one in place.
 
 ## Scope call: standalone `kwin_wayland`; the full Plasma shell is deferred, not descoped
 
@@ -150,17 +157,19 @@ the sealed host-stack count stays at 21.
   `kwinrc` in a directory named by `XDG_CONFIG_DIRS` supplies keys, the
   user's own `$XDG_CONFIG_HOME/kwinrc` **overrides** it, and dropping the
   directory from `XDG_CONFIG_DIRS` makes our keys vanish with no file ever
-  edited. The design that follows from it, none of which is built yet: we
-  **will** ship a `kwinrc` in our own directory, the launcher **will** prepend
-  that directory to `XDG_CONFIG_DIRS`, your file always wins, and uninstall
-  **will be** deleting one directory. That is the position-#1 promise made
-  mechanical — as a specification for plan Task 4, not as something you can
-  install today. The cascade behaviour itself is measured; what is unbuilt is
-  the file and the launcher that use it. It is also still a `kreadconfig6`
-  measurement rather than proof of what KWin itself reads; Task 4 re-derives
-  it against a running `kwin_wayland`.
-  Transcript:
-  `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/kconfig-cascade-probe.txt`
+  edited. That is what ships: `integration/config/kwin/` holds the `kwinrc`
+  and the `kxkbrc`, the launcher prepends that directory (only when a readable
+  `kwinrc` is in it), your file always wins, and uninstall is deleting one
+  directory. Re-derived against a **running** `kwin_wayland` rather than left
+  at the `kreadconfig6` proxy it started as, in four arms: read-back, an effect
+  visible outside KWin's own self-report, the user winning with a third value
+  that is neither ours nor the default, and the user winning on the effect in
+  both directions. One qualification the first measurement did not have: the
+  prepend also outranks `/etc/xdg`, so a **system-wide** setting of the same
+  key is replaced for this session — true of `kxkbrc`'s layout, documented at
+  the point where it matters, and recoverable with a file of the user's own.
+  Transcripts:
+  `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task{1,4}-evidence/`
   (that directory is gitignored by design, so it is local to the machine the
   work was done on rather than part of the commit).
 - **KWin's config-error channel: there is none, and that is the finding.**
@@ -177,32 +186,43 @@ the sealed host-stack count stays at 21.
   `dbus-launch(1)` says so itself ("dbus-launch will exit, and dbus-daemon
   will not be terminated automatically on logout", and, for a text-mode
   session, "do not use dbus-launch"). Nothing resident without an explicit
-  act is a project law, so the launcher **will** use `dbus-run-session`, whose
-  own man page promises the bus "will run for as long as the program does,
-  after which it will terminate", and **will** reuse an existing
-  `$DBUS_SESSION_BUS_ADDRESS` rather than nesting a second bus. Both halves
-  are plan Task 3's to build; the man-page properties behind them are quoted
-  from the installed pages.
+  act is a project law, so the launcher uses `dbus-run-session`, whose own man
+  page promises the bus "will run for as long as the program does, after which
+  it will terminate", and reuses an existing `$DBUS_SESSION_BUS_ADDRESS`
+  rather than nesting a second bus. Two things were learned by running it that
+  reading could not have given: a TERM to the `dbus-run-session` **wrapper**
+  orphans both the daemon and the compositor to PID 1, still running, so the
+  launcher signals the child and never the wrapper; and the private bus'
+  address has to be handed to the session deliberately, because KWin's
+  `/proc/<pid>/environ` is root-owned and it cannot be read back off the
+  process — without that the compositor and the session sit on different
+  buses, which is the *common* case on WSL, where a plain shell has no
+  `DBUS_SESSION_BUS_ADDRESS` at all.
 - **Two sockets, and the one that bites is the one you forget.**
   `kwin_wayland` has a `--wayland-display` (the host it connects to) and a
   `--socket` (the one its **own** embedded compositor serves). Its own help
   text says the second one "If not set `wayland-0` is used", so left alone it
   lands on a name a live desktop session may already hold. What it does when
-  that name is taken — walk up, fail, or something else — has **not** been
-  measured here, and the rule does not depend on knowing: the launcher will
-  always pass an explicit per-run socket name and never let KWin pick, so the
-  collision question never arises. That name is also specified to double as
-  the cmdline discriminator for identity-resolved kills.
+  that name is taken — walk up, fail, or something else — is still **not**
+  measured, and the rule does not depend on knowing: the launcher always
+  passes an explicit per-run socket name and never lets KWin pick, so the
+  collision question never arises. That name doubles as the cmdline
+  discriminator for identity-resolved kills. Two things the rig did add here:
+  KWin binds and **announces** that socket before it checks the host's
+  globals, so a socket appearing is not a readiness signal; and it does not
+  remove the socket or its `.lock` when it dies, so a crashed run leaves
+  litter that the launcher sweeps by the one name it generated itself.
 
-**What v1 will consist of, once the remaining tasks land** — none of these
-files exist yet, and this list is a forward reference on purpose:
+**What v1 consists of** — all of it shipped, and this list is complete:
 `integration/launcher/kwin-wsl` (the session launcher),
-`integration/config/kwin/kwinrc` (the cascaded config directory),
+`integration/config/kwin/kwinrc` + `kxkbrc` (the cascaded config directory),
+`integration/keymap/wsl-symbols` + `wsl-rules` (the XKB layout component and
+the rules mapping that make the Super key and the two routed chords work),
 `tools/parity-rig/run-kwin.sh` (the rig runner),
 `tools/parity-rig/e2e-kwin.sh` (the standing suite),
 `tests/launcher-kwin-dryrun.sh` (the dry-run contract) and
 `docs/install-wsl-kwin.md` (the walkthrough). No patches, no `sources.lock`,
-no build script — the list is complete.
+no build script.
 
 ### What is already known about the 6.6.4 binary, and what is not
 
@@ -212,24 +232,35 @@ has been checked against the version this family actually runs, and the
 deferred v2 patch shape must re-derive every one of them against the pinned
 tag before anyone budgets it.
 
-The CLI surface has been read out of the shipped 6.6.4 binary — `dnf download`
-plus `rpm2cpio`, with nothing installed — as a partial stand-in for the
-`kwin_wayland --help` transcript the plan calls for, which is blocked until
-the author installs the package. That read confirms `wayland-display`,
-`socket` (described as "Name of the Wayland socket to listen on. If not set
-`wayland-0` is used"), a positional `applications` argument ("Applications to
-start once Wayland and Xwayland server are started") and an
-`exit-with-session` option ("Exit after the session application, which is
-started by KWin, closed") are all compiled into 6.6.4. It cannot show
-short-option spellings, so whether `--socket` also answers to `-s` is
-unresolved, and **absence in that read is not evidence of absence** — string
-extraction proves a literal is present, never that a flag is missing.
+The CLI surface was first read out of the shipped 6.6.4 binary before the
+package was installed — `dnf download` plus `rpm2cpio`, nothing installed —
+and then confirmed against `kwin_wayland --help` once it was. The installed
+binary is byte-identical to the one that was read, so both reads describe the
+same file. The help output confirms the whole flag table with 0 rows wrong and
+0 missing, including the `-s` short spelling the string extraction could not
+show and the `--drm` flag it recorded as *unresolved* rather than absent — the
+one false negative in that method, which is exactly why "absence in a strings
+read is not evidence of absence" was written down rather than assumed.
+
+Three things the help text says that the strings read could not, and all three
+changed a decision: `--exit-with-session` takes a **value**, not a bare flag;
+the computed defaults are width 1024 / height 768 / scale 1 / socket
+`wayland-0`; and there are 31 long options in the registered set. The
+session hand-off was then decided by running both routes rather than by
+reading either: the positional `applications` argument cannot carry a command
+with flags in it (`QCommandLineParser` claims them and the process dies at
+parse), and `--exit-with-session` works but answers a value its splitter cannot
+turn into a program — an ordinary `FOO=bar /path/to/session` — by **starting
+nothing and saying nothing** while the compositor survives with an empty
+screen. Supervising a child was chosen for that failure mode, not for a
+feature.
 
 ## What the rig can and cannot prove
 
-Nothing yet: no run has happened. What is already known about the *shape* of
-the coming test is worth stating, because it is this family's one genuine
-rig-compatibility gap.
+The whole battery has run, and the answer is in
+[`docs/verification.md`](../../docs/verification.md) §13/§14. What follows is
+the one genuine rig-compatibility gap this family had, and how it was closed —
+kept because the shape of the ladder is the reason the result means anything.
 
 `WaylandDisplay::initialize()` hard-fails at connect time if the host does
 not advertise `wl_seat` (research §1, §7) — a materially stricter fatal
@@ -247,12 +278,18 @@ manual-only and blocks on a GUI window. A **nested seat-bearing host** was not
 considered — family 6 measured a Hyprland host on the same headless rig
 advertising `wl_seat` with `capabilities(0)`
 ([`docs/verification.md`](../../docs/verification.md) §12), so an intermediate
-compositor supplies the global that Weston withholds. Plan Task 2 tests that
-ladder, starting from the bare-weston death as its negative control, and the
-whole thesis test is gated on the host being measured WSLg-shaped first:
-`wl_seat` present, `zwp_linux_dmabuf_v1` and `wl_drm` both absent, read off
-the registry KWin itself receives. A dmabuf-advertising host would prove the
-opposite of the thesis rather than confirming it.
+compositor supplies the global that Weston withholds. That is what was built,
+starting from the bare-weston death as the negative control, and it held: a
+nested `sway` with `WLR_RENDERER=pixman` supplies the seat and withholds
+dmabuf. Measured off the registry KWin itself receives — which is the only
+list that matters — 86 globals with `wl_seat=1`, `zwp_linux_dmabuf_v1=0` and
+`wl_drm=0`, and 0 of KWin's 321 `bind` calls naming dmabuf or drm. A
+dmabuf-advertising host would have proven the opposite of the thesis rather
+than confirming it, so the gate is checked first on every run of the standing
+suite. The `--rdp` rung was measured too and is blocked on tooling rather than
+skipped — including the part that matters for anyone tempted to retry it: a
+half-open RDP peer **wedges the rig** for Wayland clients as well
+([`docs/parity-rig.md`](../../docs/parity-rig.md)).
 
 ## v2 — GPU acceleration and Xwayland (scoped, not started)
 
@@ -279,24 +316,40 @@ COPR at all.
 
 Also deferred, with reasons, in the plan: the full Plasma shell (above);
 layering family 6's rootful `-shm` Xwayland on a KWin host as a **patch-free**
-route to X11 apps for this family; `kscreen-doctor` live output management; a
-KWin patch adding a raw keymap-file-path config key, only if the user-level
-XKB path and the `Options` route both fail; and harmonizing the four
-launchers, dry-run suites or e2e suites onto shared machinery.
+route to X11 apps for this family; `kscreen-doctor` live output management;
+`SO_PEERCRED` as a stronger socket-ownership proof than the one this family can
+use (the kernel answers the peer pid, so `cap_sys_nice` cannot hide it — but
+bash cannot read it without `python3` or a helper binary, which conflicts with
+these launchers' deliberate coreutils-and-`/proc` floor); and harmonizing the
+four launchers, dry-run suites or e2e suites onto shared machinery. One item
+that *was* on this list is **dropped rather than deferred**: a KWin patch
+adding a raw keymap-file-path config key. Its condition was "only if the
+user-level XKB path and the `Options` route both fail", and it is unnecessary
+— the user-level path works for the Super key, and the two routed chords
+arrive through an XKB option requested from the environment. The whole keymap
+story ships patch-free.
 
 ## What this adapter does not ship
 
 No panel, no `plasmashell`, no theme, no wallpaper, no keybind rice, no
-terminal, and nothing resident. What you will see is KWin's own stock default
-plus our WSL wiring. The `kwinrc` this family ships **will** set only
-load-bearing wiring, every key in it **will have to** be defensible as
-machinery rather than taste, and the file **will** carry the justification per
-key — position #4 applied literally, the same way the three existing config
-packs already conform. That file does not exist yet; plan Task 4 writes it
-under exactly those constraints and checks the zero-appearance-keys rule
-mechanically. Choosing and installing a session command will be your job, and
-the launcher is specified to print exactly what to run and which
-`WAYLAND_DISPLAY` to run it with when you name none.
+terminal, and nothing resident. What you see is KWin's own stock default plus
+our WSL wiring — and with no session command, an empty grey compositor, which
+is correct rather than broken. Position #4 applied literally: the shipped
+`kwinrc` sets **zero keys**, checked mechanically, and that is not an
+approximation of the rule but the result of applying it. Every candidate key
+was measured first, and none could be shown to have an observable effect with a
+negative control — including the screen locker, the one class the plan expected
+to land there, which turned out to need a command-line flag because a config
+key can stop a timer but cannot unregister a D-Bus method. The file ships
+anyway because its presence is what gates the cascade for the whole directory,
+and `kxkbrc` beside it carries the keyboard wiring that is left. Choosing and
+installing a session command is your job, and the launcher prints exactly what
+to run and which `WAYLAND_DISPLAY` to run it with when you name none.
+
+The same rule kept a flag out: `--no-global-shortcuts` exists, and the arm that
+passed it produced a D-Bus object list and service-name list identical to
+stock, so this family has no observable for what it changes — a flag nobody has
+watched take effect does not ship, exactly as a key would not.
 
 ## Credit and differentiation: Plow (`phil-gg/configure-wsl2`)
 
@@ -336,8 +389,11 @@ consequence of one decision — one compositor hop instead of two:
 - **No hardware pin.** Plow is explicitly targeted at one device (Surface
   Laptop Studio 2, RTX 4050) with "fork and edit to target other hardware" as
   the maintainer's own framing.
-- **Rig coverage rather than a single working machine.** That is the intent;
-  it is not yet a claim — see the status note at the top of this file.
+- **Rig coverage rather than a single working machine.** A standing 28-check
+  suite anyone can re-run, against a host measured to have WSLg's constraint
+  set — with the honest other half stated in the same breath: Plow runs on real
+  hardware and this family has never run on a Windows box at all. Neither of
+  those is the same kind of evidence as the other.
 
 **The risk we are taking that Plow avoided, named rather than buried:** whether
 WSLg's RAIL shell honours a direct xdg-shell fullscreen request. KWin can
@@ -347,8 +403,12 @@ honours it the way a real kiosk shell forces it is a golden-device-only
 question, and Plow's choice not to trust that path is evidence, not noise.
 If the direct request turns out not to work, this family needs an answer to
 the single-surface-collapse problem that Plow's second Weston solves, and it
-will not be a second Weston. It goes on the golden-device list in
-`docs/verification.md` when plan Task 6 writes that section.
+will not be a second Weston. Both halves are on the golden-device list,
+`docs/verification.md` §14 — and note what v1 actually shipped in the
+meantime: it does **not** pass `--fullscreen` at all. The host window is driven
+from the Windows side by `restore-window.ps1` and `winmode.ps1`, the same
+mechanism all four families use, which moves the question rather than answering
+it.
 
 Plow's own limitations are worth recording accurately rather than as a
 put-down: cursor ghosting (open), no minimize/maximize, no Start Menu entry

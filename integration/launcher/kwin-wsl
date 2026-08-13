@@ -291,17 +291,24 @@ set -euo pipefail
 #   only on the private-bus path, swept with the other two.
 #
 # NOT removed, because they are not ours to remove — and this is the honest
-# half of the "we never touch your kwinrc" promise:
-#   $XDG_CONFIG_HOME/kwinrc              KWin AUTHORS this itself, on its own,
-#   $XDG_CONFIG_HOME/kwinoutputconfig.json  carrying groups nobody in this
-#                                        project wrote ([Desktops], [Tiling],
-#                                        [Xwayland]) and a remembered output
-#                                        configuration. Measured
-#                                        (task2-evidence/med5-scratch-home-state.txt).
+# half of the "we never touch your kwinrc" promise. KWin AUTHORS all four of
+# these itself, in whatever HOME it is given, carrying groups nobody in this
+# project wrote:
+#   $XDG_CONFIG_HOME/kwinrc                 [Desktops], [Xwayland] — 89 bytes
+#                                           on a first run, while another run
+#                                           wrote 278 bytes and three groups,
+#                                           so match the NAME, never a size
+#   $XDG_CONFIG_HOME/kwinoutputconfig.json  a remembered output configuration
+#   $XDG_CONFIG_HOME/kglobalshortcutsrc     KWin's whole default shortcut list
+#   $XDG_CACHE_HOME/ksycoca6_*              KDE's service cache
+# Measured (task2-evidence/med5-scratch-home-state.txt for the first two;
+# task6-evidence/kwin-authored-files.txt for all four, reproduced across four
+# independent scratch HOMEs from one battery).
 # We never write those files; KWin does, the way KWin does on any machine. The
 # promise this family makes is that OUR keys live in OUR directory and yours
 # always win — not that running a compositor leaves your config directory
-# untouched. docs/install-wsl-kwin.md's uninstall inventory lists both.
+# untouched. docs/install-wsl-kwin.md's uninstall inventory lists all four,
+# under a heading that says they are not ours to delete.
 #
 # ---------------------------------------------------------------------------
 # DRY-RUN CONTRACT (WSLDESK_DRY_RUN=1)

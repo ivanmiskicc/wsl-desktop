@@ -18,6 +18,11 @@ family — unpatched sway on wlroots — which has its own suite
 family has had its real-WSLg pass yet; §6 and §10 are the two itemized
 accountings of what that leaves open.
 
+**Scope note (extended with the x11shim and KWin adapters).** §11/§12 are the
+third family and §13/§14 the fourth, each with its own parallel suite and its
+own golden-device list. Four families, four suites, four accountings: §6, §10,
+§12 and §14. No family has had its real-WSLg pass.
+
 ## 1. Result: 15/16 checks PASS, 1 XFAIL, 0 FAIL, ~58s total
 
 ```
@@ -557,3 +562,193 @@ unmeasured by construction, not by omission.
 | **Per-app `d3d12` stability inside the nested session** | No `/dev/dxg` here, so the `d3d12` gallium module resolves but cannot create a screen. The pin fails at screen creation rather than loading | The composition mechanism *is* measured (`docs/traps.md` #21), and so is the fact that the nested world can be accelerated at all — `GALLIUM_DRIVER=zink` gave a real hardware context inside the `-shm` server. On WSLg the d3d12 pin will LOAD, so the documented failure message will not appear; expect a silently accelerated context, which on Intel Arc/Xe is the black-at-full-FPS one |
 | **The launcher's `assert_socket_is_ours` CONTESTED and not-ours branches** | Both require another process to bind our display number in the window between the scan and the assertion. Nothing on this box does that, and forcing it would be simulating the check rather than testing it | The classifier was reviewed against a real `/proc/net/unix` including the detail that makes CONTESTED a true positive (accepted server-side sockets inherit the listener's path, so a foreign inode at our path is not a reading artefact). The *ours-alone* branch runs on every single launch and is heavily exercised; the two failure branches have never fired live, and both are deliberately non-fatal — by the time they run the session is already starting, and a wrong answer is something to shout about rather than tear a working session down over |
 | **The launcher winning the display race in production** | It scans, then binds, and nothing reserves the number in between | An inference from the mechanism, not a measurement. The post-start assertion reports a loss rather than preventing one, and the gap is named here rather than papered over. In practice the launcher starts long after the session's own servers, which is when the scan is at its most reliable |
+
+## 13. KWin v1 — the fourth family's e2e results
+
+Fourth suite, fourth vocabulary-sharing parallel file:
+`tools/parity-rig/e2e-kwin.sh`, again parallel to the other three rather than a
+flag on any of them, for the reason `e2e-sway.sh`'s header gives at length. Run
+it yourself the same way: `tools/parity-rig/e2e-kwin.sh`, no arguments, no
+sudo.
+
+What this suite brings up is a **nested pair**: the rig's headless Weston, then
+sway with `WLR_RENDERER=pixman` as its client, then a stock unpatched
+`kwin_wayland` inside *that*, then a client inside KWin. The intermediate sway
+is not decoration and not a second compositor this family ships — it is there
+because **KWin hard-fails at connect time on a host with no `wl_seat`**, which
+the rig's bare headless Weston deliberately has none of. What sway supplies is
+the seat; what it withholds, like WSLg, is dmabuf. Every presentation figure
+below is read off **KWin's own** `WAYLAND_DEBUG` client-side stream.
+
+**Result: 28 PASS + 0 XFAIL + 0 FAIL, exit 0** — with **zero patches on both
+sides**, asserted rather than asserted-about: `adapters/kwin` exists (so the
+count is not vacuous), it has no `patches/` directory and zero `.patch` files
+anywhere under it, and the host stack is still exactly
+`aquamarine=17 + hyprland=4 = 21`. The run these numbers come from was captured
+at commit `9cc07af`; its transcript is preserved at
+`.superpowers/sdd/2026-08-13-kwin-adapter-v1/task5-evidence/battery-e2e-kwin.txt`
+(the `.superpowers/` workspace is gitignored, like `build/rig/` above — the
+reproduce command is what travels, not the log). Summary block from that file —
+**condensed, not verbatim**: the check labels, the PASS column and every figure
+are that file's own, and the evidence prose is shortened (elisions marked
+`...`, clauses tightened, the label column narrowed to fit this page). Every
+number below re-derives from the preserved transcript; the sentences around the
+numbers are this page's:
+
+```
+build-check                 PASS  kwin 6.6.4 (stock /usr/bin/kwin_wayland, cap_sys_nice=ep); runner + launcher + the 4-file config/keymap pack all present ... ZERO patches asserted NON-VACUOUSLY: adapters/kwin EXISTS, has no patches/ dir and 0 .patch files, host stack unchanged at aquamarine=17 + hyprland=4 = 21
+keymap-instrument           PASS  built clean at build/rig/e2e-kwin-keymap-dump (cc -O1 -Wall -Wextra, 0 warnings) ... Checked BEFORE anything leans on it, because an absent instrument and a compositor serving nothing produce the identical '<no keymap>' reading.
+rig-start                   PASS  headless, 1600x900 ...
+assert-baseline             PASS  no dmabuf global, wl_shm/wl_compositor/xdg_wm_base announced (matches WSLg)
+kwin-identity               PASS  pid=421277 identity-checked by the family conjunction: comm=kwin_wayland + this run's own ' -s wsl-kwin-421179 ' in cmdline + starttime + ppid == the dbus-run-session wrapper; and /proc/421277/exe reads back EMPTY on this live, healthy process — the cap_sys_nice non-dumpable property the other three families' identity check would have silently inverted into a false DIED
+qpainter-compositing        PASS  KWin's own D-Bus channel answers directly (not the shm fallback the plan allowed): 'Compositing Type: QPainter', 'Compositing is active', 'Name: KWin::Wayland::WaylandBackend' ...
+host-globals-wslg-shaped    PASS  the registry KWIN ITSELF receives carries 86 globals: wl_seat=1, zwp_linux_dmabuf_v1=0, wl_drm=0 — the WSLg shape ... Across 321 bind calls KWin makes, 0 name dmabuf or drm ... 2220 client-side + 876 server-side wire lines out of 3321 total
+survived-exit-124           PASS  run-kwin.sh exited 124 SURVIVED: still running AND still satisfying the identity conjunction at the 40s timeout instant, TERMed by us rather than dying on its own
+shm-only-presentation       PASS  wl_shm.create_pool=15, wl_shm_pool.create_buffer=3 (>0), zwp_linux_buffer_params_v1.create=0 (==0). Re-derived from the preserved wire log, not from the runner's own arithmetic.
+true-idle-floor             PASS  4 non-nil wl_surface.attach over a 40s run with NO client connected, all of them in the startup burst and none after — a bounded floor, not a stalled or a spinning compositor.
+liveness-client-stimulus    PASS  KWin presented 6 non-nil buffers to the host with foot mapped, against an idle floor of 4 in the same rig session ... The stimulus' OWN traffic is separately visible as 2 server-side attaches and is deliberately NOT the thesis figure
+damage-locality             PASS  4 damage rects on KWin's own client-side stream; smallest 216128px, largest 881716px — per region rather than whole-frame. Deliberately not a percentage: this family cannot read its nested output size ...
+launcher-session-supervised PASS  the session ran INSIDE the compositor the launcher started ...; it inherited XDG_CONFIG_DIRS with our cascaded directory PREPENDED and /etc/xdg still behind it; and the launcher propagated the session's exit status exactly (session exited 7, launcher exited 7)
+launcher-bus-handback       PASS  the session and the compositor share ONE private bus, asserted POSITIVELY: ... and the session actually reached org.kde.KWin over it (supportInformation, 4177 bytes, carrying 'Compositing Type: QPainter')
+launcher-qt-logging         PASS  QT_FORCE_STDERR_LOGGING reached KWin, proven by the PRESENCE of a line KWin is known to print rather than by the log being non-empty ... This is the behavioural coverage the dry-run suite structurally cannot give
+launcher-term-the-child     PASS  TERM went to the CHILD, proven behaviourally: after the launcher exited, ZERO processes carrying this run's own socket token survive ... Signalling the wrapper instead would have left the daemon and the compositor reparented to PID 1 and still running.
+launcher-per-run-files      PASS  all three per-run files are gone after a clean exit (socket, .lock, .dbusaddr) — swept by the launcher itself, and only ever the one name it generated
+launcher-teardown-order     PASS  with the launcher TERMed while its session was still running ... the session is stopped at line 43 and the compositor it runs inside at line 44 of the launcher's own output ... And no session survived the launcher
+served-keymap-content       PASS  all three keys read as CONTENT out of the keymap KWin actually SERVES (65586 bytes): FK13=F13, FK24=Super_L folded into Mod4, FK14=F14 — with a MUTANT CONTROL on an otherwise identical host and launcher with the pack NOT installed (65527 bytes): FK13=XF86Tools, FK24=<absent>, FK14=XF86Launch5
+launcher-xkb-export-branches PASS both branches measured from the SESSION'S OWN environment, not from the announcement: pack installed -> XKB_DEFAULT_OPTIONS='wsl:fkeys'; pack absent -> '<unset>', exported 0x AND SAID SO 1x
+sigusr1-launcher-robustness PASS  SIGUSR1 to the launcher mid-session -> exited 138; compositor gone, supervised session gone, per-run files left behind: none ... bash runs the EXIT trap BEFORE dying of an unhandled fatal signal and then re-raises
+restart-survival-3x         PASS  3/3 full start+survive+clean-teardown cycles in ONE rig session, every one identity-checked and exit 124 = SURVIVED (never 0, which would be a clean compositor exit reported as DIED)
+scratch-home-reset          PASS  the runner resets its scratch HOME between runs ... and the kwinrc now present is KWIN'S OWN — it carries [Desktops]/[Tiling]/[Xwayland] groups nobody in this project wrote
+dirty-restart-kill9         PASS  identity-checked kill -9 mid-run: the runner reported 137 DIED by SIGKILL — NOT 124 and NOT 0; the socket and .lock KWin LEAKS on its death path were both swept by the runner's backstop; a fresh instance came up and exited 124 on the same rig session
+leftover-sweep-control      PASS  positive control, run BEFORE the sweep is trusted: with one process of each swept class deliberately alive, the sweep NAMED ALL THREE ... an earlier version of this control planted the stimulus with a token in ARGV, which no real leaked foot ever has, so the sweep's stimulus class could match its own plant and nothing else
+no-leftover-processes       PASS  nothing left running ... all identity-resolved by walking /proc and reading comm, cmdline and environ, never by name
+live-desktop-untouched      PASS  inode=68 mtime=1786516056, identical before and after the whole suite — and no KWin started here wrote into the host user's own config directory (~/.config/kwinrc, kxkbrc, kwinoutputconfig.json and xkb/ all still absent), because every run used a scratch HOME
+rig-stop-clean              PASS  no pid, no socket, status reports not running
+==========================================================
+[e2e-kwin] ALL CHECKS PASSED (28 passed, 0 known-limitation xfail)
+```
+
+Seven of these are worth reading twice.
+
+- **`host-globals-wslg-shaped` is the check that keeps every other line from
+  being vacuous**, and it is proven positively rather than by a bare
+  `grep dmabuf` — which reads *hits* on this host, because wlroots advertises
+  `zwlr_export_dmabuf_manager_v1`, the screen-**capture** protocol, and that is
+  not the buffer-**submission** protocol `supportedCompositors()` gates GL on.
+  The suite counts KWin's own `wl_registry.bind` calls instead: 0 of 321 name
+  dmabuf or drm, so "never bound" and "bound but unused" are distinguished.
+- **`qpainter-compositing` is a direct measurement, not the shm fallback the
+  plan permitted.** KWin's own D-Bus `supportInformation` says
+  `Compositing Type: QPainter` in as many words. Getting to that bus needed a
+  trick, and the trick is the same finding as the check below it: KWin's
+  `/proc/<pid>/environ` is root-owned, so the run's private-bus address has to
+  come from a sidecar file the runner wrote rather than from the process.
+- **`kwin-identity` asserts a *negative* property on purpose.**
+  `/usr/bin/kwin_wayland` carries `cap_sys_nice=ep`, so the kernel makes
+  `/proc/<pid>/exe` unreadable — and the suite asserts it reads back empty, so
+  that the day a distro ships KWin without file capabilities is a day the suite
+  says so rather than a day an inherited check silently starts "working". The
+  identity conjunction that replaces it (`comm` + this run's own `-s` socket
+  token + starttime + ppid) is stricter than the exe compare it replaces
+  (`docs/traps.md` #27).
+- **`true-idle-floor` and `liveness-client-stimulus` are each other's control**,
+  in the same rig session: 4 non-nil attaches over a 40s run with no client,
+  all in the startup burst, against 6 with `foot` mapped. The counts are small,
+  so the claim rests on the idle-vs-stimulus difference rather than on volume —
+  and on the causal interleaving Task 2 measured to the microsecond (each KWin
+  presentation follows a client presentation by a few milliseconds).
+- **`served-keymap-content` reads keysyms, never a byte count.** The keymap
+  text is column-aligned, so `XF86Tools` → `F13` leaves the size *exactly*
+  unchanged — which is precisely how two dead lines shipped in this family
+  once. The check compiles a ~60-line core-Wayland client, receives
+  `wl_keyboard.keymap` and reads the resolved symbols, with a mutant control on
+  an otherwise identical host and launcher.
+- **`launcher-qt-logging` and `launcher-term-the-child` are behavioural
+  coverage the 113-check dry-run suite structurally cannot give.** Deleting the
+  real `QT_FORCE_STDERR_LOGGING` export, the real bus hand-back or the real
+  `terminate_session` call leaves that suite **fully green**, because a dry run
+  never spawns anything. That was re-measured at the current check count rather
+  than inherited as a claim.
+- **`leftover-sweep-control` fixed a real blindness rather than confirming
+  one.** Its earlier version planted a stimulus client carrying the run's token
+  in `argv`, which no genuinely leaked client ever has (the runner passes the
+  socket through the *environment*), so the control and the check agreed with
+  each other while both were blind to the thing they were named for. The
+  shipped control plants the real shape.
+
+**No check in this suite is XFAIL, and that is not a claim of superiority.**
+The other three suites each carry one structurally-unverifiable check that
+still records a result (host-size tracking, `-shm` necessity). This family's
+structurally-unverifiable items are not shaped like checks at all — they are
+Windows-side and keystroke-side, so they are itemized in §14 instead of being
+recorded here as a pass with an asterisk.
+
+**The host ladder, including the rungs that failed**, because the negative
+control is what makes the working rung mean anything:
+
+| Rung | Host | Result |
+|---|---|---|
+| **H0** | bare headless Weston on `wsl-parity-0` | **DIED, expected** — exit 1 with KWin's own `kwin_wayland_backend: wl_seat isn't supported by the host compositor`. Preserved as the negative control. It also showed KWin binding and announcing its own socket *before* checking the host's globals, so a socket appearing is not evidence of a working compositor |
+| **H1** | `sway` 1.12 with `WLR_RENDERER=pixman`, nested on the rig | **The load-bearing rung.** Supplies `wl_seat`, withholds dmabuf — the WSLg constraint set — and everything in §13 runs here |
+| **H2** | `weston --rdp` with an attached peer | **Blocked on tooling, not passed.** Measured rather than assumed: with no peer the RDP backend advertises 18 globals and `wl_seat` is not among them, so KWin dies for the same reason as H0. `sdl-freerdp` *does* run headless, but the RDP/TLS handshake never completes between freerdp 3.24.2 and the freerdp weston 14.0.1 links, and a half-open peer **wedges the rig** — a plain probe afterwards timed out having seen zero globals. That is a stronger reason to leave the rung alone than "no headless client exists", which is what an earlier report inferred and never tested. H2 does not matter to the thesis: H1 already supplies the host it needed |
+
+Same battery, same tree, no regressions elsewhere: `e2e.sh` 15 PASS + 1 XFAIL,
+`e2e-sway.sh` 16 PASS + 1 XFAIL and `e2e-x11shim.sh` 22 PASS + 1 XFAIL, all
+green back to back with the new suite in one uninterrupted run with nothing
+else touching the rig, and the four dry-run suites at 47/60/93/113
+(`task5-evidence/battery-e2e.txt`, `battery-e2e-sway.txt`,
+`battery-e2e-x11shim.txt`, `battery-launcher-*.txt`). "One battery" means
+back-to-back in one invocation: `rig.sh start` refuses an already-running rig,
+so each suite necessarily owns its own start and stop, and each one's own
+`rig-start` / `rig-stop-clean` checks are what prove the handoffs. Every other
+shipped file was proven byte-identical to the previous commit by `git diff`
+rather than by inspection.
+
+**What §13 does not cover, and must not be read as covering.** H1 is
+sway-on-the-rig, **not WSLg**: it supplies the same *constraint set* (seat
+present, dmabuf absent), which is what the thesis needs, and it is not the same
+thing as the real host. Both channels behind `qpainter-compositing` are KWin
+reporting on itself; the independent corroboration is the wire evidence in
+`shm-only-presentation`, and it agrees. The damage figures are min-vs-max
+rather than a percentage of frame, because this family cannot read its own
+nested output size. One leak shape is uncovered **by construction** and named
+rather than papered over: the bare `dbus-daemon` a `dbus-run-session` wrapper
+forks carries nothing of ours and orphans to PID 1, so no predicate can name it
+and no plant can honestly stand in for it — what covers it is the launcher
+never signalling the wrapper. And anything Windows-side or keystroke-side is
+§14, not here.
+
+**Two open questions this family raised and deliberately did not settle**,
+recorded so they are not mistaken for oversights. Both are answered in the
+sense that the behaviour is measured; neither is actioned, because both would
+change shipped code beyond this family. First, `kwin-wsl` is robust to a stray
+`SIGUSR1` (it exits 138 having run its cleanup in full — bash runs the EXIT
+trap before dying of an unhandled fatal signal, verified independently on this
+bash), so no hardening was done. Second, with **no** session command the
+launcher logs the compositor's exit status and returns 0 rather than mirroring
+it — the same answer `xwayland-wsl` gives in the same situation. Changing it in
+one launcher alone would make two launchers in this project answer identically
+shaped situations differently, so it is a family-wide question rather than a
+fix round.
+
+## 14. KWin-specific golden-device list
+
+§6 is the Hyprland family's list, §10 the sway family's and §12 the x11shim
+family's. These are the KWin items. Like §12 it is longer than it looks it
+should be, and for a related reason: this family's whole keyboard story goes
+through an XKB mechanism that the rig can prove *arrives* but can never prove
+*fires*, because no host on this box advertises a keyboard capability.
+
+| Item | Why unreachable here | What is known instead |
+|------|----------------------|------------------------|
+| **Whether WSLg's RAIL shell honours a nested compositor's xdg-shell fullscreen request** | Requires real WSLg; no rig models RAIL. This is the bet this family takes that the prior art (Plow) deliberately did not — it interposes a second Weston running `kiosk-shell.so` rather than trusting the request | Nothing. KWin *can* make the request, and this family instead drives the host window from the Windows side (`restore-window.ps1` + `winmode.ps1`), which is the same mechanism the other three families use and is itself golden-device. If the direct route turns out not to work, the answer for this family will not be a second Weston |
+| **The single-surface collapse Plow's second Weston solves** | Same: it is a property of how the RAIL shell presents one nested toplevel, and there is no RAIL here | One hop instead of two is the whole architectural difference, and it is untested against the failure it might expose. Named as a risk rather than buried — `adapters/kwin/README.md` credits Plow's choice as evidence |
+| **KWin's WSLg host window title** — whether `restore-window.ps1` and `winmode.ps1` can find it with `KDE Wayland Compositor*` | No Windows host; `powershell.exe` is not reachable from this machine at all | The pattern is not a guess: it is the stable prefix of KWin's own `set_title` request, captured off the wire on the rig (`KDE Wayland Compositor WL-0 — Press right control key to grab pointer`), and KWin was measured **rewriting it at runtime** in the same run, which is why the pattern stops where it does. What no one has done is ask a real Windows host to find that window. Same status family 6's `wlroots - WL*` pattern had, and the launcher is proven to pass this one through `wsl-common.sh` to the `.ps1` as `-TitlePattern` |
+| **Any keystroke at all** — Super via FK24, and the `Alt+F13`/`Alt+F14` chords | The nested host's seat advertises `capabilities(0)`: no `wl_keyboard`, so no key event can reach KWin here by any route | The **keymap** is proven end to end, which is more than the plan expected: KWin compiles its keymap from its own config and *serves it downward*, so the seat blocks only the event half. The keymap KWin sends its clients carries `FK13=F13`, `FK24=Super_L` folded into Mod4 and `FK14=F14`, read as content out of the served artifact with a mutant control. Whether pressing the key produces that keysym in an application is unmeasured |
+| **The two `kglobalshortcutsrc` lines in `docs/install-wsl-kwin.md` §11** | Same — and there is a second reason: nothing here can press Alt+F13 to see whether KWin's *Walk Through Windows* fires on it | The entry names and the three-field format are copied out of a `kglobalshortcutsrc` a real nested KWin 6.6.4 wrote for itself on this rig, not from documentation. The doc says in place that the lines have never been pressed |
+| **`winmode` and window restore with a KWin session inside** | Requires a real WSLg host window; neither exists here | Inherited from the Hyprland family's own verification that the *call* is made correctly with the right arguments. Two things are specific to this family and both are documented rather than tested: the title pattern is mandatory (the `.ps1` default is the Hyprland adapter's window), and nothing in this family *binds* the three window-mode keys, so they are commands the user runs |
+| **Real-WSLg QPainter behaviour and the RDP hop** | The rig's Weston re-encodes nothing and has no peer; WSLg's Weston re-encodes every frame for msrdc at whatever cadence it negotiates | Rig-side only: shm-only presentation proven positively, an idle floor of 4 attaches that stops entirely after the startup burst, and per-region damage. Whether QPainter's frames through the encode/decode hop feel interactive is unmeasured, exactly as it is for sway's pixman path (§10) |
+| **Multi-monitor** | The rig has exactly one output in every run ever made | Nothing. `--width`/`--height` were measured to be a *request* that the host's `configure()` overrides (three different asks, one identical nested size), so even the single-output geometry story is the host's answer rather than ours |
+| **`kwin_wayland` against a host that advertises dmabuf** — i.e. that the QPainter fallback is *necessary* rather than merely *sufficient* | Every rung of this family's ladder is deliberately dmabuf-less, because that is the WSLg shape. A host with dmabuf would prove the opposite of the thesis | The same structural honesty limit §12 states for `-shm`: the rig proves the software path **works**, and cannot prove it is the only one WSLg would allow. Here it is weaker still in one respect and stronger in another — nothing is being forced, so there is no flag whose necessity is in question; KWin's own `supportedCompositors()` makes the choice from the host's globals |
+| **Layering family 6's rootful `-shm` Xwayland on a KWin host** — the patch-free route to X11 apps this family points at | Nobody has run the combination | An inference from mechanism only: the rootful server needs `wl_shm` + `xdg_wm_base` from its host, and family 6's own Task 2 incidentally measured it surviving on the rig's bare Weston. One rig run would settle it. `docs/install-wsl-kwin.md` §8 says in place that this is not a tested configuration |
+| **`plasma-workspace`'s non-systemd fallback** — the one experiment that would settle the full-Plasma scope call | `plasma-workspace` is not installed here and the rig has no systemd user session | Research reads the systemd unit graph as the currently-primary path and finds the legacy `plasma-dbus-run-session-if-needed` wrapper still present. "Needs systemd" is therefore a reading of the primary path, not a measured impossibility — `adapters/kwin/README.md` states the experiment |

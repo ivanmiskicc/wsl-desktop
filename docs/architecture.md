@@ -3,11 +3,17 @@
 ```
 Windows / DWM
   └─ WSLg's Weston (RAIL, RDP transport)   ← ships with WSL, unmodified
-      └─ Hyprland                          ← presents via wl_shm, NO nested compositor
-          ├─ apps (Wayland native + rootless XWayland)
-          └─ rootful Xwayland (-shm)       ← x11shim, optional: a whole X screen in one window
-              └─ a window manager you chose, and its X11 apps
+      ├─ Hyprland                          ← presents via wl_shm, NO nested compositor
+      │   ├─ apps (Wayland native + rootless XWayland)
+      │   └─ rootful Xwayland (-shm)       ← x11shim, optional: a whole X screen in one window
+      │       └─ a window manager you chose, and its X11 apps
+      └─ kwin_wayland (QPainter/wl_shm)    ← KWin, an alternative: stock, unpatched, standalone
+          └─ the session command you named
 ```
+
+The first three families and the fourth are alternatives at the top level, not
+layers: sway occupies the same slot as Hyprland, and so does `kwin_wayland`.
+Only x11shim is a layer, and only on top of Hyprland.
 
 ## aquamarine wl_shm presentation
 
@@ -90,6 +96,81 @@ is different in kind:
    identity-checked, and this project signals nothing it has not identified.
 
 See `adapters/x11shim/README.md` and `docs/install-wsl-x11.md`.
+
+`integration/launcher/kwin-wsl` (the KWin family) is a third shape again: it
+starts a compositor like the first two, and supervises a session command like
+the third. Its list, in order:
+
+1. Refuses to start without `WAYLAND_DISPLAY`, refuses to nest inside a session
+   it started itself, and refuses if either the session command or the
+   compositor binary resolves back to the launcher.
+2. Picks this run's Wayland socket name (`wsl-kwin-<pid>`), proves it free, and
+   refuses rather than walking up to another. This step runs with the other
+   preconditions rather than later, because a refusal must not leave the
+   backgrounded window-restore loop of step 5 running.
+3. Prepends one directory to `XDG_CONFIG_DIRS` — the whole config mechanism,
+   because KWin has no `source`/`include` directive and KConfig cascades. Only
+   when a readable `kwinrc` is in it; otherwise it says so and starts KWin on
+   stock defaults. It never reads or writes the user's own `kwinrc`.
+4. Exports `XKB_DEFAULT_OPTIONS=wsl:fkeys`, appended to any existing value —
+   only when both user-tree XKB files are readable *and* the rules file really
+   maps the option. KWin ignores keyboard options in `kxkbrc` entirely, so this
+   is the one piece of the keymap that has to be an environment variable.
+5. Queries the Windows primary display's mode (`get-display-mode.ps1`, unless
+   `WSLDESK_KWIN_GEOMETRY` overrides it) and backgrounds the same host-window
+   restore/fullscreen retry loop the first two families use, with this
+   family's own title pattern.
+6. Spawns `kwin_wayland --wayland-display <host> -s <our socket> --width W
+   --height H --no-lockscreen`, under `dbus-run-session` when there is no
+   session bus and directly when there is, with `QT_FORCE_STDERR_LOGGING=1` in
+   the compositor's environment only. On the private-bus path it reads the new
+   bus' address back from a sidecar file and exports it for the session, so
+   both ends share one bus.
+7. Exports `WAYLAND_DISPLAY` (KWin's own socket) for the session command and
+   nothing else, leaves `DISPLAY` alone and says so, then runs the session as a
+   **supervised child** — argv directly, a `WSLDESK_KWIN_SESSION` string
+   through `bash -c` — and tears down session first, compositor second, both
+   identity-checked, plus the three per-run files.
+
+It exports **no** compositor variable at all: KWin selects QPainter from the
+host's own globals, so unlike sway there is nothing to select.
+
+See `adapters/kwin/README.md` and `docs/install-wsl-kwin.md`.
+
+## KWin: a cascade instead of a snippet, and an identity that cannot use `exe`
+
+Two properties of KWin shape that family more than anything about rendering
+does, and both are the opposite of what the other three taught.
+
+**Config is a cascade, so the danger runs backwards.** The other three ship a
+snippet you include from your own config, and their hazard is that our lines
+might override yours — which is why those files care about include order.
+KConfig has no include directive at all; instead a `kwinrc` in a directory
+named by `$XDG_CONFIG_DIRS` supplies keys and the user's own
+`$XDG_CONFIG_HOME/kwinrc` overrides it, key by key. So the launcher prepends
+one directory and does nothing else, our file is the weaker one by
+construction, and uninstall is deleting a directory. The measurable caveat is
+the *system's* file rather than the user's: prepending outranks `/etc/xdg`, so
+a system-configured keyboard layout is replaced for this session, recoverable
+only with a `kxkbrc` of the user's own. What that directory may contain is
+constrained by a second finding: KConfig accepts any group or key silently at
+exit 0 with no error channel anywhere (`docs/traps.md` #26), so a key that does
+nothing is indistinguishable from one that works, and this family ships only
+settings with a demonstrated effect and a negative control. Under that rule the
+shipped `kwinrc` sets nothing at all, and the screen locker — the one thing
+that had to be turned off — is a command-line flag instead (#34).
+
+**Identity cannot use `/proc/<pid>/exe`.** `/usr/bin/kwin_wayland` carries
+`cap_sys_nice`, which makes the process non-dumpable and `exe`, `environ`,
+`fd` and `maps` root-owned. The exe-equality check the other three families use
+does not merely fail to help here — it *inverts*, reporting a live compositor
+as dead, and it did exactly that before it was understood. What replaces it is
+stricter: `comm`, plus a socket name we generated ourselves appearing in the
+process' cmdline, plus `stat` field 22 to defend against pid reuse, plus ppid
+where a parent-child relationship exists (`docs/traps.md` #27). The same
+property is why the x11shim launcher's fd-based proof that a socket is ours is
+unavailable in this family, and why the launcher documents its weaker
+replacement as weaker.
 
 ## The rootful Xwayland is a client, not a display owner
 

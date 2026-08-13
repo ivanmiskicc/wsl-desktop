@@ -115,6 +115,68 @@ pre-`env.sh` `PATH`/`LD_LIBRARY_PATH` before launching the stock `Xwayland` or
 any client, because `env.sh` puts `build/prefix/lib64` ahead of the system and
 a stock binary must not load our libraries (`docs/traps.md` #24).
 
+The KWin family has a fourth runner, and it needs something none of the others
+do — **a host that advertises `wl_seat`**:
+
+```
+tools/parity-rig/rig.sh start
+tools/parity-rig/run-kwin.sh --timeout 40 --log build/rig/kwin.log \
+                             --client /usr/bin/foot
+tools/parity-rig/rig.sh stop
+```
+
+`kwin_wayland` hard-fails at connect time on a host with no seat
+(`wl_seat isn't supported by the host compositor`, exit 1), which the rig's
+headless Weston deliberately does not have — see the `wl_seat` section below.
+So `run-kwin.sh` launches its own intermediate host: `sway` with
+`WLR_RENDERER=pixman` on the rig socket, with KWin nested inside that. This is
+not a second compositor the family ships; it is the rig growing a rung. **The
+host ladder was measured in full, failures included**, because the negative
+control is what makes the working rung mean anything:
+
+| Rung | Host | Result |
+|---|---|---|
+| H0 | bare headless Weston | **DIED at connect, expected.** Preserved as the negative control, and it produced a finding: KWin binds and announces its own socket *before* checking the host's globals, so a socket appearing proves nothing |
+| H1 | `sway` 1.12, `WLR_RENDERER=pixman`, nested on the rig | **The rung everything runs on.** Supplies the seat, withholds dmabuf — WSLg's constraint set |
+| H2 | `weston --rdp` with a peer | **Blocked on tooling.** With no peer the RDP backend advertises 18 globals and no `wl_seat`, so KWin dies as on H0; `sdl-freerdp` runs headless but the RDP/TLS handshake never completes against weston 14.0.1's listener, and a half-open peer **wedges the rig** — a plain probe afterwards saw zero globals and timed out. Do not attempt this rung from automation |
+
+Four details of `run-kwin.sh` are worth knowing before writing anything that
+uses it, and three of them are laws for this family rather than conveniences.
+
+**Always its own `-s` socket, never KWin's default.** `kwin_wayland` runs two
+sockets — the host it connects to and the one its own embedded compositor
+serves — and the second defaults to the literal name `wayland-0`, which a live
+desktop can already hold. The runner generates a per-run name, refuses `--host`
+values that even *spell* a path to the live desktop's socket (compared by
+realpath, after `./wayland-1` walked past a literal string comparison once),
+and uses that name as the run's identity token. It also sweeps that one name
+and its `.lock` afterwards, because KWin does not remove them when it dies.
+
+**Identity is never `/proc/<pid>/exe`.** The binary carries `cap_sys_nice`, so
+`exe` is root-owned and reads back empty on a live process — the inherited
+check reports a healthy compositor as dead (`docs/traps.md` #27). The runner
+uses `comm` + its own socket token in cmdline + `stat` field 22 + ppid.
+
+**`QT_FORCE_STDERR_LOGGING=1` is mandatory, and the reason is not an empty
+log.** Without it the capture stays full of libwayland wire trace while every
+Qt line — including KWin's cause of death — goes to the journal instead
+(#28). Never guard on a log being non-empty here; guard on a line KWin is known
+to print.
+
+**Its wire log is the load-bearing output**, like `run-xwayland.sh`'s: every
+presentation claim about this family is a count read off **KWin's own**
+client-side `WAYLAND_DEBUG` stream. Stimulus clients are spawned with
+`WAYLAND_DEBUG` stripped and `WAYLAND_DISPLAY` replaced by KWin's own socket,
+so two interleaved streams cannot inflate an attach count — which happened here
+once. The client/server split is made on libwayland's own line formatting, and
+a **zero on the client side is a hard error rather than a zero**: the three
+thesis-negative gates (no dmabuf, no `wl_drm`, no dmabuf buffers) all read as
+satisfied on an empty dataset, so absence of data must never be survivable.
+That one is not hypothetical — the predicate was padding-fragile at first, and
+libwayland's `[%7u.%03u]` timestamps are space-padded for the first 1000
+seconds of every 71-minute wrap cycle, i.e. about 23% of runs on any machine at
+any uptime (the wlroots family had already recorded that clock's shape).
+
 ## The X0-untouched law
 
 This machine's own live desktop has an X server on `:0`, and gdm has two more
@@ -203,6 +265,19 @@ actually for: aquamarine's allocator failure happens during backend
 creation, before Hyprland does anything seat-dependent — confirmed by the
 recorded baseline below, which fails for exactly the dmabuf/allocator
 reason this rig exists to reproduce, with no seat involved at any point.
+
+**The fourth family made that deviation matter, and the fix was a rung rather
+than a change to this rig.** `kwin_wayland` treats a missing `wl_seat` as a
+connect-time fatal, so bare headless is a guaranteed failure for it. Nesting a
+seat-bearing compositor inside the rig supplies the global without giving up
+the property the rig exists for: wlroots creates a seat unconditionally, and
+its pixman renderer has no dmabuf to advertise. Measured on the rung KWin
+actually runs on: 86 globals, `wl_seat=1`, `zwp_linux_dmabuf_v1=0`, `wl_drm=0`.
+Note what a seat here still is not — the x11shim family measured a nested
+Hyprland host announcing `wl_seat` with `capabilities(0)`, and the sway host is
+the same: the global exists, no keyboard or pointer does. That is why every
+keystroke in this project is unverified by construction rather than by
+omission.
 
 (Similarly, the brief's suggested `--backend=headless-backend.so` /
 `--backend=rdp-backend.so` don't match weston 14's actual flag values —
