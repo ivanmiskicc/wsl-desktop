@@ -86,6 +86,29 @@ set -euo pipefail
 # security regression, not a fix), never `-glamor` (v2, and incompatible with
 # -shm anyway).
 #
+# THE DISPLAY NUMBER IS `-displayfd`'s TO CHOOSE HERE, AND THAT IS DELIBERATE
+# — the one place this family's own law is knowingly not applied. The SHIPPED
+# launcher (integration/launcher/xwayland-wsl) does the opposite: it scans
+# /proc/net/unix for a genuinely free number, passes `:<N>` explicitly, and
+# asserts after startup that the socket is its own, because "free" to
+# `-displayfd` means free-BY-BIND. A rootful Xwayland writes no lock file and
+# Xtrans unlinks an existing pathname socket before binding its own, so a
+# number that merely looks free can be taken from a live server with no error
+# on either side (docs/traps.md #18).
+#   This runner keeps the unguarded shape because it is the rig instrument
+# that MEASURED that mechanism: the transcript in task2-evidence/60-display-
+# number-forensics.txt is this script's own server (`-displayfd 1 -shm
+# -noreset -fullscreen`) holding :1 alongside the host Hyprland's rootless
+# one. A runner that could not take a display could not have shown that a
+# launcher must refuse to.
+#   What bounds the risk is not the number but the X0 law: /tmp/.X11-unix/X0
+# — this machine's LIVE desktop — is fingerprinted before and after every run
+# and any change exits 126, overriding the outcome code (above). Everything
+# else in that directory belongs to servers the rig started. Observed on this
+# box, from the servers' own stderr: an abstract-socket-protected display is
+# already refused at bind time ("server already running"), which is why the
+# scan moves past :0 rather than through it.
+#
 # AUTH, and why the cookie is added twice: the display number is not known
 # until AFTER the server is up, but the server loads its -auth file at
 # startup. That is not the deadlock it looks like — the X server's

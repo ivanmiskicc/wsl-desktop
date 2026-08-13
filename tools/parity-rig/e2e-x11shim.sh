@@ -95,6 +95,23 @@ set -uo pipefail
 # way it comes out. Necessity rests on patch 0003's WSLg-tested finding and
 # stays a golden-device item (docs/verification.md).
 #
+# THE TWO CONTROL SERVERS THIS SCRIPT STARTS ITSELF (the `-shm` control and
+# the leftover-sweep control) pick their display number the way the rig runner
+# does — by bind attempt, with `-displayfd` reporting whichever number Xwayland
+# found free — and NOT the way the shipped launcher does (scan /proc/net/unix,
+# pass `:<N>` explicitly, assert afterwards). That is deliberate: the
+# launcher's law exists to protect a user's live session, while these two are
+# throwaway controls on a rig whose one untouchable thing, this machine's live
+# `:0`, is protected by the X0 hygiene law rather than by how a number is
+# chosen. What "free by bind" cannot tell them is whether the socket they
+# ended up on is really theirs — a pathname socket can be taken over silently
+# (docs/traps.md #18) — so both call control_display_is_ours() once the number
+# is known: the launcher's post-start assertion (xwayland-wsl:472) in the shape
+# this file needs, comparing the inodes bound at /tmp/.X11-unix/X<N> in
+# /proc/net/unix against the fds of the pid we forked ourselves. The verdict
+# goes into the check's own evidence either way, and the sweep control refuses
+# to point a client at a display that fails it.
+#
 # THE STIMULUS CLIENT is python3 + tkinter, generated into build/rig/ by this
 # script (no repo file, nothing installed): this machine has no xterm, xeyes
 # or xclock, and tkinter has no Wayland backend at all, so it CANNOT silently
@@ -723,6 +740,14 @@ check_build() {
   # only REPORTS its patch counts into an unconditional PASS (e2e.sh's
   # check_build), so nothing anywhere asserted them until this line existed.
   local x11shim_n aq_n hy_n
+  # The tree has to BE there first. `find` on a missing directory prints
+  # nothing and `wc -l` answers 0, so without this guard both assertions below
+  # would go green on an adapter that had been deleted or renamed — the
+  # zero-patches law satisfied by the absence of everything.
+  if [[ ! -d "${REPO_ROOT}/adapters/x11shim" ]]; then
+    record FAIL "build-check" "${REPO_ROOT}/adapters/x11shim does not exist — 'zero patches' cannot be asserted against a tree that is not there, and the checks below would pass vacuously on it"
+    return
+  fi
   x11shim_n=$(find "${REPO_ROOT}/adapters/x11shim" -name '*.patch' 2>/dev/null | wc -l)
   if [[ -d "${REPO_ROOT}/adapters/x11shim/patches" ]]; then
     record FAIL "build-check" "adapters/x11shim/patches exists — v1 ships ZERO patches on both sides by definition (plan §Global Constraints). A patch here is a BLOCKED report to the controller and v2 scope, never a quiet change."
@@ -1082,6 +1107,59 @@ check_display_confusion() {
   record PASS "display-confusion" "the stimulus is a client of OUR rootful server (xprop -name found its WM_CLASS on ${ST_DISPLAY}) and is NOT a host toplevel (0 lines in hyprctl clients name it), while the host shows exactly 1 org.freedesktop.Xwayland toplevel — ours. Note xwayland: 0 on that toplevel is CORRECT: a rootful server is a native Wayland client."
 }
 
+# control_display_is_ours <n> <pid> — the launcher's assert_socket_is_ours
+# (integration/launcher/xwayland-wsl:472) in the shape this file needs it.
+# Prints a one-line verdict on stdout and returns 0 only when the socket at
+# :<n> is held by <pid> and by nobody else. Reading a process's own fds is
+# only ever done for a server this script forked itself, which is why reading
+# another user's /proc never comes up. Non-fatal by construction, like the
+# launcher's: the caller decides what a bad verdict costs.
+control_display_is_ours() {
+  local n="$1" pid="$2"
+  local sock="${X11_SOCKET_DIR}/X${n}"
+  local ours="" theirs="" inode fd target
+  local -a our_inodes=()
+
+  for fd in "/proc/${pid}/fd/"*; do
+    target="$(readlink -- "${fd}" 2>/dev/null || true)"
+    [[ "${target}" =~ ^socket:\[([0-9]+)\]$ ]] || continue
+    our_inodes+=("${BASH_REMATCH[1]}")
+  done
+
+  while read -r inode; do
+    [[ -n "${inode}" ]] || continue
+    if [[ "${#our_inodes[@]}" -gt 0 ]] \
+      && printf '%s\n' "${our_inodes[@]}" | grep -qxF "${inode}"; then
+      ours="${inode}"
+    else
+      theirs+="${inode} "
+    fi
+  done < <(awk -v want="${sock}" 'NR > 1 && $8 == want { print $7 }' /proc/net/unix 2>/dev/null || true)
+
+  if [[ -z "${ours}" ]]; then
+    if [[ -z "${theirs}" ]]; then
+      printf 'NOT OURS: nothing at all is bound at %s, although pid %s reported that display' \
+        "${sock}" "${pid}"
+    else
+      printf 'NOT OURS: %s is bound by inode(s) %s, none of which pid %s holds' \
+        "${sock}" "${theirs% }" "${pid}"
+    fi
+    return 1
+  fi
+  # Why a foreign inode here is a true positive rather than an artefact of
+  # reading /proc/net/unix: an ACCEPTED server-side connection inherits the
+  # listener's path in that file, so a healthy server with clients attached
+  # shows several rows at one path — but every one of those inodes is held by
+  # the listener itself and therefore appears in the fd scan above.
+  if [[ -n "${theirs}" ]]; then
+    printf 'CONTESTED: %s is held by pid %s (inode %s) AND by inode(s) %s that are not its' \
+      "${sock}" "${pid}" "${ours}" "${theirs% }"
+    return 1
+  fi
+  printf 'display ownership asserted: %s (inode %s) is held by pid %s and nobody else' \
+    "${sock}" "${ours}" "${pid}"
+}
+
 # check_shm_control — INFORMATIONAL/XFAIL by law, whichever way it comes out.
 # The rig proves -shm WORKS; it cannot prove -shm is NECESSARY, because this
 # box hands the Hyprland under test a real render node, so the host advertises
@@ -1147,6 +1225,11 @@ check_shm_control() {
     return
   fi
 
+  # The number came back from a bind attempt, so it is only evidence that
+  # SOMETHING was listening there — see the control-server note in the header.
+  local ours=""
+  ours="$(control_display_is_ours "${n}" "${ctl_pid}")"
+
   sleep 6
   local alive="no" attaches shm_bufs dmabuf_bufs dmabuf_bind
   kill -0 "${ctl_pid}" 2>/dev/null && alive="yes"
@@ -1154,7 +1237,7 @@ check_shm_control() {
   shm_bufs=$(grep -c 'wl_shm_pool#[0-9]*\.create_buffer' "${ctl_log}" 2>/dev/null || true)
   dmabuf_bufs=$(grep -c 'zwp_linux_buffer_params_v1#[0-9]*\.create' "${ctl_log}" 2>/dev/null || true)
   dmabuf_bind=$(grep -c 'wl_registry#[0-9]*\.bind(.*zwp_linux_dmabuf_v1' "${ctl_log}" 2>/dev/null || true)
-  record XFAIL "shm-control-run" "INFORMATIONAL, and the honesty constraint in one line: WITHOUT -shm the server also came up on this host (:${n}, alive after 6s: ${alive}, ${attaches} attach(es), wl_shm buffers=${shm_bufs}, dmabuf buffers=${dmabuf_bufs}, dmabuf binds=${dmabuf_bind}). This box exposes a real render node to the host, so glamor has a device to use — WSLg's is vgem, where it dies on first attach. The rig therefore proves -shm WORKS and can never prove it is NECESSARY; necessity rests on patch 0003's WSLg-tested finding and stays a golden-device item."
+  record XFAIL "shm-control-run" "INFORMATIONAL, and the honesty constraint in one line: WITHOUT -shm the server also came up on this host (:${n}, alive after 6s: ${alive}, ${attaches} attach(es), wl_shm buffers=${shm_bufs}, dmabuf buffers=${dmabuf_bufs}, dmabuf binds=${dmabuf_bind}). This box exposes a real render node to the host, so glamor has a device to use — WSLg's is vgem, where it dies on first attach. The rig therefore proves -shm WORKS and can never prove it is NECESSARY; necessity rests on patch 0003's WSLg-tested finding and stays a golden-device item. ${ours}."
   terminate_control_server "${ctl_pid}" "${auth}" "${n}"
 }
 
@@ -1423,6 +1506,12 @@ run_config_snippet() {
     mon_w="$(jq -r '.[0].width' <<<"${mon_json}" 2>/dev/null)"
     mon_h="$(jq -r '.[0].height' <<<"${mon_json}" 2>/dev/null)"
     mon_scale="$(jq -r '.[0].scale' <<<"${mon_json}" 2>/dev/null)"
+    # `%d` TRUNCATES, and that is only safe because every rig run this family
+    # has ever made is one output at 1280x720 @ scale 2 — an integral logical
+    # size. Under a fractional scale these two numbers would disagree with the
+    # compositor's own rounding and the check would go red on the arithmetic
+    # rather than on the snippet. A fractional-scale rig mode has to fix this
+    # line first.
     want_w="$(awk -v w="${mon_w}" -v s="${mon_scale}" 'BEGIN{printf "%d", w/s}' 2>/dev/null)"
     want_h="$(awk -v h="${mon_h}" -v s="${mon_scale}" 'BEGIN{printf "%d", h/s}' 2>/dev/null)"
     block="$(xwayland_toplevel "${HOST_SIG}")"
@@ -1507,7 +1596,17 @@ run_restart_survival() {
       continue
     fi
     local note=""
-    [[ "${#extra[@]}" -gt 0 ]] && note=" (runner --client pid=${ST_CLIENT_PID:-<none>})"
+    if [[ "${#extra[@]}" -gt 0 ]]; then
+      # Cycle 3 exists to exercise the runner's OWN --client path. If its
+      # state file carries no pid for that client, the runner never spawned
+      # one (or never recorded it) and this cycle measured exactly what the
+      # other two did — a SURVIVED that would have looked identical.
+      if [[ ! "${ST_CLIENT_PID}" =~ ^[0-9]+$ ]]; then
+        cycle_report+="cycle${i}: --client was requested but the runner's state file carries no CLIENT_PID (got '${ST_CLIENT_PID}') — the shipped --client path was NOT exercised; "
+        all_ok=0
+      fi
+      note=" (runner --client pid=${ST_CLIENT_PID:-<none>})"
+    fi
     finish_runner
     if [[ "${RUNNER_RC}" == "124" ]]; then
       cycle_report+="cycle${i}: 124 SURVIVED${note}; "
@@ -1684,11 +1783,18 @@ run_leftover_sweep_control() {
     waited=$((waited + 1))
   done
 
+  # Same bind-attempt caveat as the -shm control (header), with teeth here: a
+  # client pointed at a display we cannot show is ours would make the stimulus
+  # half of this control a statement about somebody else's server.
+  local ours="" ours_ok=0
   if [[ -n "${n}" ]]; then
-    XAUTHORITY="${auth}" xauth -q -f "${auth}" add ":${n}" MIT-MAGIC-COOKIE-1 "${cookie}" 2>/dev/null
-    if [[ "${CLIENT_AVAILABLE}" -eq 1 ]] \
-      && spawn_stimulus ":${n}" "${auth}" "${RIG_DIR}/e2e-x11shim-sweepctl-stimulus.log"; then
-      stim_ok=1
+    if ours="$(control_display_is_ours "${n}" "${ctl_pid}")"; then
+      ours_ok=1
+      XAUTHORITY="${auth}" xauth -q -f "${auth}" add ":${n}" MIT-MAGIC-COOKIE-1 "${cookie}" 2>/dev/null
+      if [[ "${CLIENT_AVAILABLE}" -eq 1 ]] \
+        && spawn_stimulus ":${n}" "${auth}" "${RIG_DIR}/e2e-x11shim-sweepctl-stimulus.log"; then
+        stim_ok=1
+      fi
     fi
   fi
 
@@ -1706,18 +1812,22 @@ run_leftover_sweep_control() {
     record XFAIL "leftover-sweep-control" "could not start a deliberate leaked X server on the rig's weston, so the sweep's Xwayland half is unexercised this run — see ${ctl_log}. Stimulus half: ${saw_stim}."
     return
   fi
+  if [[ "${ours_ok}" -ne 1 ]]; then
+    record FAIL "leftover-sweep-control" "the control server reported :${n}, but the socket there is not its own, so no client was pointed at it and this positive control did not run as designed — ${ours}"
+    return
+  fi
   if [[ "${CLIENT_AVAILABLE}" -ne 1 || "${stim_ok}" -ne 1 ]]; then
     if [[ "${saw_xw}" == "yes" ]]; then
-      record XFAIL "leftover-sweep-control" "the sweep caught the deliberately leaked Xwayland (${want_xw}), but no stimulus client could be started to exercise the other half: ${CLIENT_UNAVAILABLE_REASON:-the stimulus never mapped}"
+      record XFAIL "leftover-sweep-control" "the sweep caught the deliberately leaked Xwayland (${want_xw}), but no stimulus client could be started to exercise the other half: ${CLIENT_UNAVAILABLE_REASON:-the stimulus never mapped}. ${ours}"
     else
-      record FAIL "leftover-sweep-control" "the sweep did NOT catch a deliberately leaked Xwayland (wanted ${want_xw}, saw: ${seen:-nothing}), and the stimulus half could not be exercised"
+      record FAIL "leftover-sweep-control" "the sweep did NOT catch a deliberately leaked Xwayland (wanted ${want_xw}, saw: ${seen:-nothing}), and the stimulus half could not be exercised. ${ours}"
     fi
     return
   fi
   if [[ "${saw_xw}" == "yes" && "${saw_stim}" == "yes" ]]; then
-    record PASS "leftover-sweep-control" "positive control: with one leaked Xwayland (pid ${ctl_pid}, our own -auth cookie) and one leaked stimulus client (pid ${want_stim#stimulus:}, our own script path) deliberately alive, the sweep named BOTH — so the empty sweep below is a result, not a check that cannot fail. Both were then torn down identity-checked."
+    record PASS "leftover-sweep-control" "positive control: with one leaked Xwayland (pid ${ctl_pid}, our own -auth cookie) and one leaked stimulus client (pid ${want_stim#stimulus:}, our own script path) deliberately alive, the sweep named BOTH — so the empty sweep below is a result, not a check that cannot fail. Both were then torn down identity-checked. ${ours}"
   else
-    record FAIL "leftover-sweep-control" "the sweep is blind: wanted ${want_xw} (saw ${saw_xw}) and ${want_stim} (saw ${saw_stim}); it reported: ${seen:-nothing}"
+    record FAIL "leftover-sweep-control" "the sweep is blind: wanted ${want_xw} (saw ${saw_xw}) and ${want_stim} (saw ${saw_stim}); it reported: ${seen:-nothing}. ${ours}"
   fi
 }
 
