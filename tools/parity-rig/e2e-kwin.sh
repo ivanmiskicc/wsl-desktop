@@ -320,6 +320,31 @@ is_kwin_of() {
   return 0
 }
 
+# environ_names_our_socket <pid> — true when this process was pointed at one of
+# THIS FAMILY's per-run sockets through WAYLAND_DISPLAY. It exists because the
+# stimulus client is the one swept class that carries no token in its argv: the
+# runner spawns it as `exec /usr/bin/foot` with the socket in the ENVIRONMENT
+# only (run-kwin.sh:923), so a cmdline-only predicate for it could never match
+# anything but a planted control.
+#
+# Only meaningful for processes that are NOT non-dumpable. kwin_wayland's own
+# environ is root-owned under cap_sys_nice and reads back empty, which is why
+# the compositor class matches on cmdline instead — there the socket really is
+# in argv. foot carries no file capabilities, so its environ is readable.
+# An unreadable environ returns false rather than true: this names a leak
+# positively or not at all, and never guesses.
+#
+# Read through `cat` INSIDE the substitution for the same reason cmdline_of
+# does — a redirect's failure when a pid vanishes mid-walk is the shell's, and
+# the inner command's own 2>/dev/null cannot suppress it.
+# shellcheck disable=SC2002 # the `cat` IS the fix; see cmdline_of.
+environ_names_our_socket() {
+  local pid="$1" raw
+  raw="$(cat "/proc/${pid}/environ" 2>/dev/null | tr '\0' '\n' || true)"
+  [[ -n "${raw}" ]] || return 1
+  grep -qE '^WAYLAND_DISPLAY=wsl-kwin-' <<<"${raw}"
+}
+
 is_our_host_sway() {
   local pid="$1" exe
   [[ -n "${pid}" ]] || return 1
@@ -2286,11 +2311,39 @@ sweep_leftovers() {
         out+="kwin:${p} "
         ;;
       foot)
-        [[ "${cmd}" == *"${SWEEP_TOKEN}"* ]] || continue
+        # THE PREDICATE A REAL LEAK WOULD HAVE TO TRIP, not one only a plant
+        # can. A leaked stimulus carries NO token in its cmdline — run-kwin.sh
+        # spawns it as `exec /usr/bin/foot` with the socket in the environment
+        # only — so matching cmdline alone would make this class a check that
+        # cannot fail on the thing it names, which is this family's
+        # most-ledgered defect class (the padding predicate, the M9b bus
+        # assertion that accepted no-bus, the empty-CAPS PASS). The cmdline arm
+        # is kept for a client that does name a socket; the environ arm is what
+        # catches the real shape, and the control plants ONLY the real shape.
+        [[ "${cmd}" == *"wsl-kwin-"* ]] || environ_names_our_socket "${p}" || continue
         out+="stimulus:${p} "
         ;;
       *)
-        [[ "${cmd}" == *"${SWEEP_TOKEN}"* ]] || continue
+        # dbus-run-session really does carry our token, so this arm is real for
+        # it: the launcher invokes it as `dbus-run-session -- bash -c '...'  _
+        # <socket>.dbusaddr <kwin_bin> -s <socket> ...` (kwin-wsl:1057-1059), so
+        # its cmdline names this run twice. Matched on the family prefix rather
+        # than on the control's own token, which is what the first version of
+        # this line used — that version could not have seen a real wrapper
+        # either.
+        #
+        # NAMED LIMIT, on the record rather than papered over: the dbus-daemon
+        # that wrapper forks does NOT carry anything of ours. It runs as
+        # `dbus-daemon --nofork --print-address 4 --session`, its address goes
+        # out on fd 4 rather than into argv, and an ORPHANED one has ppid 1 so
+        # its lineage is gone too. No predicate here can see that shape and no
+        # plant can honestly stand in for it, so this class covers THE WRAPPER,
+        # not the daemon. What keeps the daemon from being orphaned in the first
+        # place is the launcher never signalling the wrapper (TERM to the
+        # wrapper is exactly what orphans daemon+compositor to PID 1 — measured,
+        # Task 2); this sweep is not a second line of defence for it, and the
+        # evidence string below says so rather than implying coverage.
+        [[ "${cmd}" == *"wsl-kwin-"* ]] || continue
         out+="dbus:${p} "
         ;;
     esac
@@ -2309,11 +2362,24 @@ SWEEP_TOKEN="e2e-kwin-sweepctl-$$"
 #
 # WHAT THE THREE PLANTED PROCESSES ARE, stated exactly rather than implied:
 # each is `/usr/bin/bash` COPIED under the name the sweep looks for, running
-# `sleep` with this control's own token in its argv. So each one really does
-# have that comm and really does carry the token, which is the whole of what the
-# sweep tests — it has no other predicate for them to fool. They are NOT a real
-# compositor, a real terminal or a real bus daemon, and this control does not
-# claim they are.
+# `sleep` and carrying this control's own token — the compositor and the bus
+# wrapper in their ARGV, the stimulus in its ENVIRONMENT. So each one really
+# does have that comm and really does trip the same predicate a real leak of its
+# class would trip, which is the whole of what the sweep tests. They are NOT a
+# real compositor, a real terminal or a real bus daemon, and this control does
+# not claim they are.
+#
+# THE STIMULUS PLANT'S SHAPE IS A CORRECTION, recorded because the check it
+# replaced was green and hollow. Round 3 of this control planted foot with the
+# token in ARGV and the sweep matched it there — but a REAL leaked foot has no
+# token in argv at all (run-kwin.sh spawns it as `exec /usr/bin/foot` with the
+# socket in the environment only), so the sweep's stimulus class could match
+# nothing except this control's own plant. Control and check agreed with each
+# other and neither could see the thing they were named for. Both were changed
+# together: the sweep reads /proc/<pid>/environ for that class, and the plant
+# carries the socket the same way a real one does. The same line for the D-Bus
+# class matched only the control's token too, and now matches the family prefix
+# a real dbus-run-session actually carries.
 #
 # THE INTERPRETER COPY IS NOT FUSSINESS, AND THIS FILE REPRODUCED THE FAILURE IT
 # EXISTS TO AVOID — TWICE, IN TWO DIFFERENT WAYS. An earlier control in this
@@ -2346,13 +2412,21 @@ run_leftover_sweep_control() {
     return
   fi
 
-  "${dir}/kwin_wayland" -c 'sleep 90; :' "wsl-kwin-${SWEEP_TOKEN}" >/dev/null 2>&1 &
+  # The compositor and the wrapper carry the socket in ARGV, which is the shape
+  # a real one has (kwin_wayland gets `-s <socket>`; dbus-run-session gets the
+  # .dbusaddr path and the whole kwin argv after `--`).
+  "${dir}/kwin_wayland" -c 'sleep 90; :' "-s wsl-kwin-${SWEEP_TOKEN}" >/dev/null 2>&1 &
   leak_kwin=$!
   CLEANUP_LEAK_PIDS+=" ${leak_kwin}"
-  "${dir}/foot" -c 'sleep 90; :' "${SWEEP_TOKEN}" >/dev/null 2>&1 &
+  # THE STIMULUS PLANT CARRIES THE SOCKET IN ITS ENVIRONMENT AND NOTHING IN ITS
+  # ARGV, on purpose. That is the shape a real leaked foot has, and planting a
+  # token in argv instead — which is what the first version of this control did
+  # — tests a predicate no real leak could ever trip. The plant now trips the
+  # SAME predicate a real leak would, which is the whole point of a control.
+  WAYLAND_DISPLAY="wsl-kwin-${SWEEP_TOKEN}" "${dir}/foot" -c 'sleep 90; :' >/dev/null 2>&1 &
   leak_client=$!
   CLEANUP_LEAK_PIDS+=" ${leak_client}"
-  "${dir}/dbus-daemon" -c 'sleep 90; :' "${SWEEP_TOKEN}" >/dev/null 2>&1 &
+  "${dir}/dbus-daemon" -c 'sleep 90; :' "wsl-kwin-${SWEEP_TOKEN}" >/dev/null 2>&1 &
   leak_dbus=$!
   CLEANUP_LEAK_PIDS+=" ${leak_dbus}"
   sleep 1
@@ -2401,7 +2475,7 @@ run_leftover_sweep_control() {
     record FAIL "leftover-sweep-control" "the sweep is BLIND to ${missing}— it reported: ${seen:-nothing}. An empty answer from a blind sweep is worse than no sweep at all. Planted: ${planted_detail}"
     return
   fi
-  record PASS "leftover-sweep-control" "positive control, run BEFORE the sweep is trusted: with one process of each swept class deliberately alive at once (${planted_detail}— each is /usr/bin/bash copied under the name the sweep looks for, running a two-command '-c' string so bash does not exec away its own name, and carrying this control's own token '${SWEEP_TOKEN}' in its argv; comm and token are exactly and only what the sweep tests), the sweep NAMED ALL THREE: ${seen}. So the empty answer below is a result, not a check that cannot fail. All three were then torn down. The sweep walks /proc and reads comm+cmdline; a pgrep -f cleanup in this family matched its OWN SHELL twice when it was tried."
+  record PASS "leftover-sweep-control" "positive control, run BEFORE the sweep is trusted: with one process of each swept class deliberately alive at once (${planted_detail}— each is /usr/bin/bash copied under the name the sweep looks for, running a two-command '-c' string so bash does not exec away its own name, and carrying this control's own token '${SWEEP_TOKEN}' THE WAY A REAL LEAK OF ITS CLASS CARRIES IT: the compositor and the bus wrapper in argv, the stimulus in WAYLAND_DISPLAY and nothing in argv), the sweep NAMED ALL THREE: ${seen}. So the empty answer below is a result, not a check that cannot fail. That distinction is not theoretical here — an earlier version of this control planted the stimulus with a token in ARGV, which no real leaked foot ever has, so the sweep's stimulus class could match its own plant and nothing else; control and check agreed with each other while both were blind. All three were then torn down. The sweep walks /proc and reads comm, cmdline and (for the stimulus class) environ; a pgrep -f cleanup in this family matched its OWN SHELL twice when it was tried."
 }
 
 run_leftover_sweep() {
@@ -2415,7 +2489,7 @@ run_leftover_sweep() {
     is_our_host_sway "${p}" && host_left+="${p} "
   done
   if [[ -z "${leftovers}" && -z "${files}" && -z "${host_left}" ]]; then
-    record PASS "no-leftover-processes" "nothing left running: no kwin_wayland carrying a wsl-kwin-* socket token that was not already there, no stimulus client, no per-run D-Bus process, and no ${PREFIX}/bin/sway host — all identity-resolved by walking /proc and reading comm plus cmdline, never by name; and no wsl-kwin-* files left in ${XDG_RUNTIME_DIR}"
+    record PASS "no-leftover-processes" "nothing left running: no kwin_wayland carrying a wsl-kwin-* socket token that was not already there, no stimulus client pointed at one of our sockets by WAYLAND_DISPLAY, no dbus-run-session wrapper carrying one of our tokens, and no ${PREFIX}/bin/sway host — all identity-resolved by walking /proc and reading comm, cmdline and environ, never by name; and no wsl-kwin-* files left in ${XDG_RUNTIME_DIR}. SCOPE, stated so this is not read as more than it is: the bare dbus-daemon a wrapper forks carries nothing of ours in argv and orphans to ppid 1, so no predicate here can name that one shape — it is covered by the launcher never signalling the wrapper (Task 2 measured that a TERM there is what orphans it), not by this sweep."
   else
     record FAIL "no-leftover-processes" "still running: ${leftovers:-none}; leftover host sway: ${host_left:-none}; leftover per-run files: ${files:-none}"
   fi
