@@ -26,6 +26,14 @@
 # WEAKER one by construction, and anything you set yourself wins without you
 # doing anything at all.
 #
+# THAT IS TRUE OF YOUR FILE, NOT OF THE SYSTEM'S. The launcher PREPENDS our
+# directory to $XDG_CONFIG_DIRS, which puts it ahead of /etc/xdg — so where we
+# do set a key, we outrank a system-wide default that an administrator or a
+# distribution package put there, and only a file of your own in
+# $XDG_CONFIG_HOME outranks us. This file sets nothing, so nothing here can
+# collide; the file that can is `kxkbrc` beside it, which sets a keyboard
+# layout, and its header says so at the point where it matters.
+#
 # That is a promise, and it is measured rather than asserted
 # (.superpowers/sdd/2026-08-13-kwin-adapter-v1/task4-evidence/
 # cascade-battery.txt, against a running kwin_wayland 6.6.4, read back through

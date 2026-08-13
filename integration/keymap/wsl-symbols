@@ -10,13 +10,24 @@
 // system tree, so this needs no root and touches nothing under
 // /usr/share/X11/xkb.
 //
-// WHY THIS EXISTS ALONGSIDE integration/keymap/wsl-keymap.xkb. They carry the
-// same three key overrides for the same reason, in two formats that are not
-// interchangeable. wsl-keymap.xkb is a COMPLETE keymap (`xkb_keymap { ... }`)
-// because Hyprland's `input:kb_file` and sway's `xkb_file` load a whole keymap
-// from a path. KWin has no such setting; it takes a layout NAME and resolves it
-// through the ordinary rules, which needs a partial symbols component like this
-// one. Keep the two in sync: if the key list below changes, change it there.
+// WHY THIS EXISTS ALONGSIDE integration/keymap/wsl-keymap.xkb, AND WHY IT
+// CARRIES ONE KEY WHERE THAT FILE CARRIES THREE. wsl-keymap.xkb is a COMPLETE
+// keymap (`xkb_keymap { ... }`) because Hyprland's `input:kb_file` and sway's
+// `xkb_file` load a whole keymap from a path. KWin has no such setting; it
+// takes a layout NAME and resolves it through the ordinary rules, which needs a
+// partial symbols component like this one.
+//
+// That difference is not cosmetic, and it costs this family two of the three
+// keys. A layout component is merged BEFORE `inet(evdev)` — the rules resolve
+// a layout to `pc+wsl(super)+inet(evdev)` — so anything this file says about a
+// key that inet also defines is overwritten immediately. FK24 survives because
+// inet never mentions it. FK13 and FK14 do not: inet gives them XF86Tools and
+// XF86Launch5, and an override here is INERT. See the F13/F14 section at the
+// bottom of this file for what was measured and what is left to try.
+//
+// So: keep the FK24 line in sync with wsl-keymap.xkb, and do NOT "restore" the
+// F13/F14 lines to match it — they were here once, did nothing, and shipped
+// undetected because the byte count cannot see them.
 //
 // Validate: xkbcomp -w0 -I$HOME/.config/xkb <a keymap including this> out.xkm
 // (never to /dev/null — xkbcomp refuses that target). Measured on this project's
@@ -42,11 +53,50 @@ xkb_symbols "super" {
     key <FK24> { [ Super_L ] };
     modifier_map Mod4 { <FK24> };
 
-    // F13 and F14 are the other two keys super-router.ps1 synthesises
-    // (Alt+Tab -> Alt+F13, Alt+F4 -> Alt+F14). Unlike FK24 these DO carry
-    // symbols in inet(evdev) — but the wrong ones: XF86Tools and XF86Launch5,
-    // multimedia keysyms no F13/F14 bind will ever match. Overriding them here
-    // is what makes those two chords bindable at all.
-    key <FK13> { [ F13 ] };
-    key <FK14> { [ F14 ] };
+    // F13/F14 ARE DELIBERATELY ABSENT. Adding them here is the mistake this
+    // file shipped once; the section below says what happened and why nothing
+    // replaced them.
 };
+
+// ---------------------------------------------------------------------------
+// F13 AND F14: NOT DELIVERABLE IN THIS FAMILY BY ANY ROUTE MEASURED SO FAR
+// ---------------------------------------------------------------------------
+//
+// F13 and F14 are the other two keys integration/windows/super-router.ps1
+// synthesises: Alt+Tab arrives as Alt+F13 and Alt+F4 as Alt+F14. The other
+// three families rebind them from wsl-keymap.xkb. This family currently
+// cannot, and a reader who expects the cheatsheet's Alt+Tab routing to work
+// under KWin needs to find that here rather than discover it by pressing keys.
+//
+// WHAT WAS MEASURED (task4-evidence/fkeys-battery.txt, fkeys-library.txt):
+//
+//   1. IN THE LAYOUT COMPONENT (round 1's shape): INERT. The rules resolve to
+//      `pc+wsl(super)+inet(evdev)`, inet merges last and re-assigns both keys.
+//      A compiled keymap showed FK13=XF86Tools and FK14=XF86Launch5 — byte for
+//      byte identical to a plain `us` layout — while FK24 came through as
+//      Super_L. It shipped undetected because the keymap text is
+//      COLUMN-ALIGNED: `XF86Tools` -> `F13` leaves the size EXACTLY unchanged
+//      (65586 both ways), so the wire-size check that proved the FK24 half is
+//      structurally blind to this one.
+//
+//   2. THROUGH AN XKB OPTION, which is the one component class XKB appends
+//      AFTER inet: WORKS IN THE LIBRARY, DEAD THROUGH KWIN. A user rules file
+//      (`! include %S/evdev` first, then an `! option = symbols` mapping) plus
+//      `Options=wsl:fkeys` gives FK13=F13 and FK14=F14 from libxkbcommon
+//      directly. KWin 6.6.4 never applies it. That is not about our file:
+//      a STOCK option needing nothing of ours (`caps:swapescape`, defined in
+//      the system rules) also does nothing — CAPS stays Caps_Lock — under
+//      `Options=` AND under `X11Options=`. The option never reaches
+//      libxkbcommon, so no rules file could have helped.
+//
+//   3. MAPPING THE LAYOUT ITSELF in a user rules file, in both directive
+//      orders: also inert.
+//
+// UNTESTED LEAD, recorded so it is not re-derived from scratch: libkwin.so.6
+// contains the literals XKB_DEFAULT_RULES / MODEL / LAYOUT / VARIANT /
+// OPTIONS. If KWin honours the environment where it ignores the config file,
+// XKB_DEFAULT_OPTIONS set by the launcher would be a route. Nobody has run it.
+// The plan's deferred list also carries a KWin patch adding a raw
+// keymap-file-path config key "only if Task 4 proves the user-level XKB path
+// and the Options route both fail" — the Options half of that condition is now
+// met, with the user-level path itself working for FK24.

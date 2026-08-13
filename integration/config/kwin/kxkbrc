@@ -17,6 +17,12 @@
 # WHAT THIS IS FOR
 # ---------------------------------------------------------------------------
 #
+# THE SUPER KEY ONLY. This file wires up Super, and nothing wires up F13/F14 in
+# this family — integration/keymap/wsl-symbols' bottom section carries the three
+# routes that were measured and the one that is still untested. If you came here
+# expecting the Alt+Tab / Alt+F4 routing the other three adapters have, read that
+# section: it does not work under KWin today, and the reason is not this file.
+#
 # WSLg's RDP client (msrdc.exe) swallows the physical Super/Windows key before
 # any compositor on this side ever sees a scancode for it.
 # integration/windows/super-router.ps1 works around that by translating a Super
@@ -81,6 +87,20 @@
 # layout is what KWin uses. If you already have a keyboard layout you care
 # about, add the component to your own list rather than letting this file
 # replace it — `wsl` is a layout like any other and composes the same way.
+#
+# BUT A SYSTEM-LEVEL LAYOUT DOES NOT WIN, AND THAT IS THE ONE PLACE THIS PACK
+# CAN SURPRISE YOU. The launcher PREPENDS our directory to $XDG_CONFIG_DIRS, so
+# our file outranks anything in /etc/xdg — a layout your distribution or your
+# administrator configured system-wide (say `de`) is replaced by `wsl` for the
+# session this launcher starts, silently, and the only way to get it back is a
+# kxkbrc of your OWN in $XDG_CONFIG_HOME, which outranks us in turn. The
+# "your file always wins" promise is about YOUR file; it is not a promise about
+# the system's. If you rely on a system-configured layout, the fix is one file:
+#
+#     printf '[Layout]\nLayoutList=de,wsl\nVariantList=,super\n' > ~/.config/kxkbrc
+#
+# (`wsl` composes as an additional group, so both layouts stay available and the
+# Super wiring still applies.)
 
 [Layout]
 LayoutList=wsl
