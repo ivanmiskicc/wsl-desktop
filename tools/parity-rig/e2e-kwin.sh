@@ -2069,7 +2069,17 @@ run_sigusr1_measurement() {
   else
     answer+=" was gone"
   fi
-  answer+="; the supervised session${orphan_sessions:+ SURVIVED reparented: ${orphan_sessions}}${orphan_sessions:- was gone}; per-run files left behind: ${files_after:-none}"
+  # Written as a branch rather than as `${v:+A}${v:-B}`, which is NOT an
+  # if-then-else and printed the pid list twice when it was non-empty: `:-`
+  # substitutes only when the variable is unset or empty, so a non-empty value
+  # expands to ITSELF in the second half. Found by reading the XFAIL branch's
+  # own output under mutation M9 — the only run in which that branch fires.
+  if [[ -n "${orphan_sessions}" ]]; then
+    answer+="; the supervised session SURVIVED reparented: ${orphan_sessions}"
+  else
+    answer+="; the supervised session was gone"
+  fi
+  answer+="; per-run files left behind: ${files_after:-none}"
 
   if [[ -z "${kwin_after}" && -z "${files_after}" && -z "${orphan_sessions}" ]]; then
     record PASS "sigusr1-launcher-robustness" "${answer}. So the launcher IS robust to a stray SIGUSR1, and THE MECHANISM was measured rather than assumed once this result contradicted the assumption behind the check: bash runs the EXIT trap BEFORE dying of an unhandled fatal signal (termsig_handler -> run_exit_trap) and then re-raises, so the wait status is still 128+signo while cleanup() has already run in full — terminate_session, terminate_kwin, reap_wrapper and remove_own_kwin_socket all fire. Verified independently on this bash outside the suite, in both the foreground-sleep and the blocked-in-wait shapes (the launcher's own), in task5-evidence/bash-signal-law.txt. NOTE this DIVERGES from what Task 4 observed, where a SIGUSR1 arriving from the screen locker's collapse left a .lock and a .dbusaddr behind: that signal was delivered across the whole session at once (compositor subshell, session AND launcher), which is not the same event as a signal delivered to the launcher alone, and only the second is what this check sends. --no-lockscreen removed that cause; this shows the launcher also survives the signal arriving on its own."
