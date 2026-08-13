@@ -38,6 +38,21 @@ instead of a memory.
 | Package | Tested version | Family | How it was read |
 | --- | --- | --- | --- |
 | `xorg-x11-server-Xwayland` | 24.1.9-1.fc42 | 6 — x11shim (`adapters/x11shim/README.md`) | `rpm -q xorg-x11-server-Xwayland` on Fedora 42, 2026-08-12 |
+| `kwin` | 6.6.4-2.fc42 — **resolved, NOT yet installed or tested** | 4 — kwin (`adapters/kwin/README.md`), v1 in progress | `dnf install --assumeno kwin` + `dnf repoquery` on Fedora 42, 2026-08-13. `rpm -q kwin` says **not installed** on the development machine |
+
+The `kwin` row is the one entry in this table that does **not** yet mean what
+the heading says. Nothing has been tested against it: `kwin` was not installed
+when the row was written, `kwin_wayland` has never been run here, and the
+figure is what the `updates` repo resolves to, not what a running binary
+reported. It is recorded anyway because the version is load-bearing for the
+family's packaging story, and it must be replaced with the `rpm -q kwin`
+figure — plus a `kwin_wayland --version` reading — as soon as the author runs
+the family's one `sudo dnf install kwin`. Two packaging facts that hold
+regardless: install `kwin`, **never** `kwin-wayland` (the separate subpackage
+survives only at the stale `6.3.4` in the base `fedora` repo, and only
+resolves correctly today because `kwin` 6.6.4 carries
+`Obsoletes: kwin-wayland < 6.3.90`), and the transaction is 24 packages / 47
+MiB that does not include `plasma-workspace`.
 
 The x11shim adapter needs no version floor to state: every flag it uses
 (`-displayfd`, `-shm`, `-noreset`, `-geometry`, `-auth`) is

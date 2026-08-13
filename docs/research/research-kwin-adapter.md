@@ -28,6 +28,20 @@ All file:line references below are against these trees.
 
 ## 0. Headline answer: GPU acceleration and patch-scope, up front
 
+> **Correction (2026-08-13, kwin v1 Task 1) — every file:line in this
+> document is against `v6.7.4`; the version this adapter actually runs is
+> `6.6.4`.** Stated once here rather than at each citation, because it
+> applies to all of §0, §1, §3 and §6. Fedora 42 ships `kwin-6.6.4-2.fc42`
+> (`updates` repo) — one minor behind the upstream stable this research
+> cloned, which §8 itself records. v1 reads no source and compiles nothing,
+> so nothing in it breaks; but **the deferred v2 patch shape must re-derive
+> every file:line against the tag actually pinned** before anyone budgets
+> it. A line number from `v6.7.4` is not evidence about the binary a user
+> runs. Transcript:
+> `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/kwin-package-resolution.txt`
+> (that directory is gitignored by design, so the file is local to the
+> machine the work was done on rather than part of the commit).
+
 **Same headline conclusion as the wlroots research: no dmabuf, no GPU
 acceleration out of the box — but the patch to add it is architecturally
 *smaller* for KWin than for wlroots, not larger, because KWin's own buffer
@@ -115,6 +129,50 @@ switch (`main_wayland.cpp:462-485`):
 | `--virtual` | Offscreen virtual framebuffer backend — no host socket at all, unrelated to nesting. |
 | `--width`/`--height`/`--scale`/`--fullscreen`/`--output-count` | Fed straight into `WaylandBackendOptions` (`main_wayland.cpp:579-586`) — direct analog of aquamarine/wlroots' output-sizing options. |
 | `--xwayland-fd`/`--xwayland-display`/`--xwayland-xauthority` | For a pre-spawned Xwayland (not the default path). |
+
+> **Partial verification (2026-08-13, kwin v1 Task 1) — not a correction:
+> nothing in the table above is shown wrong, and the check that would settle
+> it is still outstanding.** The plan's Task 1 gate is a
+> `kwin_wayland --help` transcript diffed against this table. `kwin` is not
+> installed on the development machine and installing it needs
+> sudo, so the gate is **BLOCKED**. What was done instead:
+> `dnf download kwin` + `rpm2cpio` into a scratch directory — installing
+> nothing — and the CLI literals read out of the shipped
+> `kwin-6.6.4-2.fc42.x86_64` binary
+> (sha256 `923dcc28a47ebef334a174783958ddc092c845e1ffb178c69b13064dfdd03060`).
+>
+> **Method limit, stated before the findings:** `strings(1)` over `.rodata`
+> proves a literal is *compiled in*. It does not prove an option is
+> registered or active, it cannot show short-option spellings (so whether
+> `--socket` also answers to `-s` is **unresolved**), and **absence by this
+> method is not evidence of absence** — a first pass here wrongly reported
+> half the table missing, which turned out to be an artifact of literals
+> being concatenated in the pool and of Qt storing `QCommandLineOption`
+> names as UTF-16. Both encodings are searched below.
+>
+> Present in 6.6.4: `wayland-display` ("The Wayland Display to use in
+> windowed mode on platform Wayland"), `socket` ("Name of the Wayland socket
+> to listen on. If not set `wayland-0` is used" — note the **named default**,
+> which is why the launcher always passes its own), `xwayland`,
+> `x11-display`, `virtual`, `width`/`height`/`scale`/`fullscreen`/
+> `output-count`, `xwayland-fd`/`xwayland-fds`/`xwayland-display`/
+> `xwayland-xauthority`. Also present and **not listed in the table above**,
+> all four relevant to this adapter: a positional `applications` argument
+> ("Applications to start once Wayland and Xwayland server are started" — so
+> `kwin_wayland` *can* start the session command itself),
+> `exit-with-session` ("Exit after the session application, which is started
+> by KWin, closed"), `no-lockscreen` ("Starts the session without lock
+> screen support") and `no-global-shortcuts`, plus `replace`, `locale1`,
+> `inputmethod` and `no-kactivities`. Not found by this method: `drm` —
+> which given the caveat above means *unresolved*, not absent, and the
+> binary does still carry the runtime string "No backend specified,
+> automatically choosing drm". That same string family independently
+> confirms the auto-selection claim below on the shipped version rather than
+> on `v6.7.4`: 6.6.4 contains "No backend specified, automatically choosing
+> Wayland because WAYLAND_DISPLAY is set". Transcript:
+> `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/kwin-wayland-6.6.4-binary-strings.txt`;
+> the blocked gate itself is recorded in the same directory as
+> `kwin-help-BLOCKED.txt`.
 
 **Backend selection is automatic** exactly like wlroots: if none of
 `--drm`/`--x11-display`/`--wayland-display`/`--virtual` is passed, KWin
@@ -269,6 +327,30 @@ extra requirement beyond what `--wayland-display`/`$WAYLAND_DISPLAY` already
 needs. This is close in spirit and cost to Hyprland's single-exec launcher
 model.
 
+> **Correction (2026-08-13, kwin v1 Task 1) — `export $(dbus-launch)` leaks a
+> resident daemon and this project may not ship it.** The KDE wiki recipe
+> quoted above is left standing because it records what the wiki says, but it
+> is not what the launcher does. `dbus-launch(1)` on this box
+> (`dbus-tools-1.16.0-3.fc42`) is explicit about both halves: for the
+> bare-`eval`-into-your-environment usage, "Note that in this case,
+> dbus-launch will exit, and dbus-daemon will **not** be terminated
+> automatically on logout"; and, in its own words, "To start a D-Bus session
+> within a text-mode session, **do not use dbus-launch**. Instead, see
+> dbus-run-session(1)." A bus daemon that outlives the session and that
+> nothing reaps is exactly what this project's nothing-resident-without-an-
+> explicit-act law forbids
+> (`docs/discussions/convenience-vs-freedom.md`, positions #3 and #4).
+>
+> The v1 launcher therefore uses `dbus-run-session -- kwin_wayland ...`,
+> whose man page promises the opposite property — "The dbus-daemon will run
+> for as long as the program does, after which it will terminate" — and
+> reuses an existing `$DBUS_SESSION_BUS_ADDRESS` when one is already set
+> rather than nesting a second bus, which is the logic
+> `plasma-dbus-run-session-if-needed` (below) already implements. Whether
+> `kwin_wayland` is *fatal* without any bus at all is unmeasured; plan Task 2
+> measures it. Man-page transcripts:
+> `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/dbus-session-tools.txt`.
+
 **Full Plasma (plasmashell + kwin_wayland via `startplasma-wayland`) is a
 materially bigger ask — this is the actual scope decision this research
 surfaces.** The current upstream startup path
@@ -381,6 +463,38 @@ client would.
   config key alongside the existing rule-based ones. This is a concrete,
   KWin-specific integration cost the Hyprland and (per the sibling doc)
   wlroots adapters don't pay.
+
+  > **Correction (2026-08-13, kwin v1 Task 1) — the three options omit the
+  > only one compatible with position #1; call it (d).** Option (a) as
+  > written ("install it as a real layout/variant/symbols component in the
+  > system's XKB data tree") needs root and writes under
+  > `/usr/share/X11/xkb`, which
+  > `docs/discussions/convenience-vs-freedom.md` position #1 forbids
+  > outright: our packages never change an existing setup. Option (b) pays
+  > the same installation cost by this document's own admission, so it is
+  > forbidden on the same grounds in its system-wide form. Option (c) is a
+  > KWin patch, and v1 ships none.
+  >
+  > **(d) a per-user XKB include path.** libxkbcommon has honoured
+  > `$XDG_CONFIG_HOME/xkb/{symbols,rules,...}` since 1.0 — the same mechanism
+  > as (a), with no root, no system change, and a one-directory uninstall.
+  > That the installed library really carries it is read from the library
+  > itself rather than from documentation: `strings` over
+  > `libxkbcommon.so.0` (`libxkbcommon-1.8.1-1.fc42`) contains
+  > `XDG_CONFIG_HOME`, `%s/.config/xkb` and `XKB_CONFIG_EXTRA_PATH` beside
+  > the system `/usr/share/X11/xkb` and `XKB_CONFIG_ROOT` paths. Referenced
+  > from `kxkbrc`'s `LayoutList`/`VariantList` exactly as (a) would be.
+  >
+  > **Unverified against KWin specifically.** libxkbcommon honouring the path
+  > is not the same claim as KWin resolving a `kxkbrc` layout name through
+  > it, and neither is measured here. Plan Task 4 probes it, and expects the
+  > live-propagation half to XFAIL on the rig with the cause *measured*
+  > rather than assumed — the rig's host chain has no keyboard capability, so
+  > no keymap ever reaches KWin (family 6 measured `capabilities(0)` on the
+  > same rig, `docs/verification.md` §12). If (d) fails, the fallback is (b)
+  > in its per-user form, or deferring the keymap to golden-device with the
+  > reason written down. Transcript:
+  > `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/corrections-crosscheck.txt`.
 - **Super/Meta handling:** `Qt::Key_Meta` is tracked as one of KWin's
   recognized modifier keys (`keyboard_input.cpp:270`, the
   `s_modifierKeys` array), and global-shortcut binding runs through
@@ -461,6 +575,37 @@ a rig defect — `assert-baseline.sh`'s existing dmabuf-probe technique
 (§1's own method) still applies unchanged for the dmabuf-absence check
 itself.
 
+> **Correction (2026-08-13, kwin v1 Task 1) — defaulting `run-kwin.sh` to
+> `--rdp` mode is one option, and it is the worst one for automation. A
+> third host was never considered.** The seat finding itself is sound and is
+> not in dispute: `wl_seat` is a connect-time fatal check
+> (`wayland_display.cpp:260-263`, against `v6.7.4`), the headless rig
+> genuinely advertises none, and that is why plan Task 2 opens by
+> reproducing the bare-weston death as a **negative control** rather than
+> skipping it. What does not follow is the `--rdp` conclusion.
+>
+> An automated suite cannot attach a peer on this machine. FreeRDP 3.24.2 is
+> installed and ships exactly three client binaries — `xfreerdp`,
+> `wlfreerdp`, `sdl-freerdp` (`rpm -ql freerdp`, plus `winpr-hash` and
+> `winpr-makecert`, which are not clients) — and **all three need a display;
+> the package ships no headless client**. `tools/parity-rig/view.sh`'s own
+> header says it is "Manual use only: this opens a GUI window and blocks
+> until it's closed, so it is never run from an automated check." An `--rdp`
+> default would make the family's standing suite unrunnable.
+>
+> **The option this section misses is a nested seat-bearing host.** wlroots
+> creates a seat unconditionally, and family 6 measured exactly that on this
+> same headless rig: a Hyprland host announcing `wl_seat#17.name("Hyprland")`
+> followed by `capabilities(0)` (`docs/verification.md` §12). An intermediate
+> compositor therefore supplies the global Weston withholds, without an RDP
+> peer and without a display. Plan Task 2 tests that ladder — H0 bare weston
+> (expected to die), H1 sway 1.12 with `WLR_RENDERER=pixman`, H2 `--rdp` only
+> as a documented manual fallback — and gates the whole thesis on measuring
+> **both** halves from the registry globals KWin itself receives: `wl_seat`
+> present *and* `zwp_linux_dmabuf_v1` absent. A host that advertises dmabuf
+> makes the test vacuous rather than passing. Transcript:
+> `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/corrections-crosscheck.txt`.
+
 - **`xwayland-argv-shm` check** (`docs/verification.md` §2, check 5) has a
   direct analog once §6's patch lands — identical `pgrep`-diff technique.
 - **`assert-baseline.sh` and the dmabuf-probe technique** are
@@ -472,6 +617,35 @@ itself.
   liveness check would look structurally different from both
   `run-hyprland.sh` and a hypothetical `run-sway.sh` (checking for the
   D-Bus service name or the `-s`/`--socket` socket file's existence instead).
+
+  > **Correction (2026-08-13, kwin v1 Task 1) — this conflates identity
+  > checking with state querying, and only the second one differs.**
+  > Identity checking in this project has never used a compositor's IPC, in
+  > any family. It is `/proc/<pid>/exe` plus a `/proc/<pid>/cmdline`
+  > discriminator, and it is the same apparatus everywhere: `run-sway.sh:92`,
+  > `run-xwayland.sh:67-75,166-203`, and all three standing suites
+  > (`e2e.sh`, `e2e-sway.sh`, `e2e-x11shim.sh` carry 2, 8 and 9 such reads
+  > respectively). Grepping every script under `tools/parity-rig/` for
+  > `hyprctl`/`swaymsg` on an identity line returns **zero** hits. The reason
+  > is trap 5: name matching finds the querying process itself, so kills are
+  > identity-resolved rather than `pgrep`-resolved, and an IPC handle would
+  > not answer the question being asked anyway ("is *this pid* still the
+  > program I forked?").
+  >
+  > So a `run-kwin.sh` identity check is **structurally identical** to the
+  > other three, not different: the pid we forked ourselves, `AND` its
+  > `/proc/<pid>/exe` realpath, `AND` this run's own `--socket` name in its
+  > cmdline. What genuinely differs is *state querying* — D-Bus
+  > (`org.kde.KWin`) and `kscreen-doctor` here, where the other families have
+  > `hyprctl`/`swaymsg` — and liveness, which in every family is measured
+  > from the compositor's own `WAYLAND_DEBUG` wire stream rather than from
+  > any IPC. Left uncorrected, this sentence would invite a future plan to
+  > invent apparatus it does not need. One real KWin-specific wrinkle the
+  > section does not mention: `/usr/bin/kwin_wayland_wrapper` ships beside
+  > the binary and may `exec`/fork the real one, so which pid the conjunction
+  > must hold on is a thing to measure (plan Task 2), not to assume.
+  > Transcript:
+  > `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/corrections-crosscheck.txt`.
 
 ---
 
@@ -496,6 +670,38 @@ itself.
   this doc independently found** — a recurring, load-bearing fact for this
   project's version-pinning discipline generally, not a KWin-specific
   surprise.
+
+  > **Correction (2026-08-13, kwin v1 Task 1) — `dnf install kwin-wayland`
+  > resolves fine on this box, and the reason it does is load-bearing.** The
+  > bullet above reports that it "found no matching package under this repo
+  > configuration" and suggests a fresh check elsewhere. Measured here, same
+  > machine, same repo configuration, non-root
+  > (`dnf install --assumeno` resolves a transaction without installing
+  > anything): `dnf install kwin` and `dnf install kwin-wayland` produce a
+  > **byte-identical** 24-package / 47 MiB transaction — identical enough
+  > that the two transcripts share a sha256 once the echoed command line is
+  > stripped. Neither pulls `plasma-workspace` (0 occurrences in either),
+  > which is the standalone scope showing up in the dependency graph.
+  >
+  > The mechanism: `kwin` 6.6.4 carries `Obsoletes: kwin-wayland < 6.3.90`
+  > (`dnf repoquery --obsoletes kwin`), so the stale spelling redirects.
+  > `/usr/bin/kwin_wayland` now ships in the **main `kwin` package** —
+  > `dnf repoquery -l kwin-0:6.6.4-2.fc42.x86_64` lists `/usr/bin/kwin`,
+  > `/usr/bin/kwin_wayland` and `/usr/bin/kwin_wayland_wrapper` — while the
+  > standalone `kwin-wayland` subpackage survives only at `6.3.4-1.fc42` in
+  > the base `fedora` repo. **The docs must still say `kwin`**: a reader who
+  > pins `kwin-wayland` on a distro without that obsoletes line gets 6.3.4.
+  >
+  > Two smaller facts found in the same pass and worth having on record.
+  > `/usr/bin/kwin` in the 6.6.4 package is a **symlink to `kwin_wayland`**,
+  > not a separate X11 binary — it is still a distro-owned path, which is why
+  > this family's launcher is named `kwin-wsl` rather than `kwin`. And the
+  > `kwin` package itself installs
+  > `/usr/lib/systemd/user/plasma-kwin_wayland.service`; that unit has **no
+  > `[Install]` section**, so nothing enables or starts it on its own, and the
+  > target that binds it (`plasma-workspace-wayland.target`, §4) ships in
+  > `plasma-workspace`, which this transaction does not install. Transcripts:
+  > `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/{dnf-assumeno-kwin.txt,dnf-assumeno-kwin-wayland.txt,dnf-transaction-diff.txt,kwin-package-resolution.txt,kwin-systemd-unit.txt}`.
 - **Packaging strategy implication:** for a **bare `kwin_wayland`, CPU/
   QPainter-only nested-WM adapter** (§4's narrower scope option), the same
   "stock packages suffice, no COPR needed" story the wlroots doc reached
@@ -517,6 +723,38 @@ itself.
   counted as in-scope for a credible v1, rather than the "pure integration,
   no COPR" story the wlroots doc could plausibly claim for its own CPU-only
   v1.
+
+  > **Correction (2026-08-13, kwin v1 Task 1) — the conclusion is wrong
+  > because its premise is wrong about this project's own record. v1 needs
+  > no COPR and no patch.** The premise is that "this project's other
+  > adapters already treat Xwayland-`-shm` as mandatory scope, not an
+  > optional add-on". Two sealed branches say otherwise:
+  >
+  > - **Family 2 (wlroots/sway) shipped v1 with Xwayland off.**
+  >   `integration/config/sway-wsl.conf:132` is literally `xwayland disable`,
+  >   and that adapter's own README points an X11-needing user at the
+  >   Hyprland family or at v2. Zero patches, shipped, sealed.
+  > - **Family 6 (x11shim) shipped an entire X11 world with zero patches on
+  >   both sides**, by nesting a *rootful* `-shm` Xwayland inside an existing
+  >   session rather than patching any compositor's spawn path.
+  >   `find adapters/x11shim -name '*.patch'` returns 0; the host stack's
+  >   count stays 21, all of them family 1's.
+  >
+  > So Xwayland-`-shm` is not mandatory v1 scope in this project, it is a
+  > per-family call with precedent both ways, and KWin v1 makes the same call
+  > family 2 made: `--xwayland` is never passed, and the X11 story is
+  > deferred with **two** patch-free routes named rather than one patched one
+  > (wait for v2's 1-commit `-shm` addition, or layer family 6's rootful
+  > server on a KWin host — the latter needs no patch at all and is on the
+  > plan's deferred list).
+  >
+  > **What survives from this bullet:** §6's patch-*shape* analysis is right
+  > about the patch — one line in `XwaylandLauncher::start()`'s hardcoded
+  > argv, one commit — and a COPR does become necessary the moment §0's GPU
+  > series or §6's patch lands. It is wrong only about the *necessity* for
+  > v1. The "stock packages suffice" story the wlroots doc reached holds here
+  > too, and for the same reason. Transcript:
+  > `.superpowers/sdd/2026-08-13-kwin-adapter-v1/task1-evidence/corrections-crosscheck.txt`.
 
 ---
 
@@ -639,16 +877,27 @@ ordering makes sense.
    survives; this is the KWin-family analog of the wlroots doc's task 1
    "should pass immediately" baseline claim, with the caveat that "pass"
    requires the RDP-mode rig, not headless.
+   *(Corrections, 2026-08-13, kwin v1 Task 1: `--rdp` is not required and is
+   the worst option for automation — see §7's correction block, and the
+   nested seat-bearing host it names. And the package is `kwin`, not
+   `kwin-wayland` — see §8's correction block.)*
 3. **Xwayland `-shm` patch (§6).** One-line addition to
    `XwaylandLauncher::start()`'s hardcoded argument list. One commit,
    directly modeled on H3. Needs a COPR-buildable patched `kwin` the moment
    this lands (§8) — this project's other adapters already treat
    Xwayland-shm as in-scope, so budget this into v1, not a stretch goal.
+   *(Correction, 2026-08-13, kwin v1 Task 1: they do not — family 2 shipped
+   `xwayland disable` and family 6 shipped zero patches on both sides. This
+   is v2, and v1 needs no COPR. See §8's correction block.)*
 4. **v1 integration layer** (scope depends on task 1): launcher variant
    (env vars per §5), keymap installation path (§5's XKB-data-tree finding
    — budget real setup cost here, not just a config line), output sizing
    via `kscreen-doctor` (§5), `run-kwin.sh` hardened to `e2e.sh`-equivalent
-   rigor. If full-Plasma scope is chosen, this task also covers the
+   rigor.
+   *(Correction, 2026-08-13, kwin v1 Task 1: the system XKB data tree needs
+   root and is forbidden by position #1 — the per-user include path, option
+   (d), is the one to budget. See §5's correction block. `kscreen-doctor` is
+   deferred: v1 sizes the output with `--width`/`--height` at launch.)* If full-Plasma scope is chosen, this task also covers the
    systemd-unit/D-Bus session bring-up (§4).
 5. **GPU path — render-device override + compositor-gating relaxation
    (§0 steps 1-2).** Small, testable independent of the presentation patch.
