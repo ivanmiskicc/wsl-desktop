@@ -52,6 +52,14 @@ set -euo pipefail
 #                       already true at the timeout instant and nothing
 #                       afterward unmakes it; that case is logged and the KILL
 #                       is skipped rather than risked on an unverified pid.
+#   126 SOCKET-MISMATCH — KWin reported serving a socket other than the one
+#                       this run named. Every figure from such a run describes
+#                       a socket we did not ask for, so no verdict is reported.
+#                       Same shape as run-xwayland.sh's X0-hygiene 126: a
+#                       violation that must not be loseable behind a green run.
+#   127 READ-BACK-MISSING — KWin never printed its socket announcement, which
+#                       QT_FORCE_STDERR_LOGGING=1 guarantees it prints. Means
+#                       the log capture is broken, NOT that the socket is fine.
 #   *   DIED          — KWin's own exit status. 0 is a real outcome here (a
 #                       clean compositor exit is still not SURVIVED) and
 #                       callers must treat it as a named FAIL, never as pass.
@@ -266,6 +274,12 @@ is_our_kwin() {
   [[ -n "${pid}" ]] || return 1
   [[ -d "/proc/${pid}" ]] || return 1
   [[ "$(comm_of "${pid}")" == "kwin_wayland" ]] || return 1
+  # STRUCTURE: with a bus, KWin is the wrapper's child and must stay so — if it
+  # were ever reparented, the pid we hold is no longer the process we forked.
+  # Skipped when --dbus none, where there is no wrapper and $! was KWin itself.
+  if [[ -n "${WRAPPER_PID}" ]]; then
+    [[ "$(ppid_of "${pid}")" == "${WRAPPER_PID}" ]] || return 1
+  fi
   local cmd
   cmd="$(cmdline_of "${pid}")"
   # Our own per-run socket token. Accept both spellings we might have passed.
@@ -519,6 +533,28 @@ teardown_client() {
 # KWin teardown — the child, never the wrapper (trap 12 third hat)
 # ---------------------------------------------------------------------------
 
+# kill_kwin_now — the failure-path shutdown, for when the run is already over
+# and no verdict about survival is being made. Identity-checked TERM, bounded
+# wait, identity-checked KILL. The happy path does NOT use this: it has its own
+# inline TERM so the 124/125 reasoning stays visible where the decision is made.
+kill_kwin_now() {
+  [[ -n "${KWIN_PID}" ]] || return 0
+  if ! is_our_kwin "${KWIN_PID}"; then
+    err "not signalling pid=${KWIN_PID}: it does not satisfy the identity conjunction"
+    return 0
+  fi
+  kill -TERM "${KWIN_PID}" 2>/dev/null || true
+  local waited=0
+  while kill -0 "${KWIN_PID}" 2>/dev/null && [[ "${waited}" -lt $((KILL_AFTER_SECS * 5)) ]]; do
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  if kill -0 "${KWIN_PID}" 2>/dev/null && is_our_kwin "${KWIN_PID}"; then
+    kill -KILL "${KWIN_PID}" 2>/dev/null || true
+  fi
+  reap_wrapper
+}
+
 # reap_wrapper — after KWin is down, dbus-run-session exits on its own and
 # takes its private bus with it. We only WAIT for it; sending it a signal is
 # what orphans the daemon, so this function never does.
@@ -581,6 +617,17 @@ main() {
   [[ -n "${XDG_RUNTIME_DIR:-}" ]] || { err "XDG_RUNTIME_DIR is not set"; exit 1; }
   [[ -x "${KWIN_BIN}" ]] || { err "${KWIN_BIN} not found — sudo dnf install kwin"; exit 1; }
 
+  # Scratch HOME is regenerated per run, exactly as run-sway.sh:120 does for
+  # its own. This is not hygiene theatre: KWin WRITES here. A round-1 battery
+  # left a KWin-authored kwinrc (Desktops/Tiling/Xwayland groups) and a
+  # kwinoutputconfig.json carrying a remembered 1024x768 mode, and those
+  # persisted into every later run — which is why geometry run B read back a
+  # mode it had never been asked for. A compositor that remembers state across
+  # runs makes every "same host, one variable changed" comparison a lie, and
+  # Task 4's cascade proof is exactly that shape, so it depends on this reset.
+  rm -rf -- "${SCRATCH_HOME}"
+  mkdir -p -- "${SCRATCH_HOME}/.config"
+
   local kwin_log="${log_target}.kwin.log"
   local client_log="${log_target}.client.log"
   local host_log="${log_target}.host.log"
@@ -597,12 +644,28 @@ main() {
   # 1. The Wayland host
   # -------------------------------------------------------------------
   if [[ -n "${host_display}" ]]; then
-    if [[ "${host_display}" == "wayland-1" ]]; then
-      err "--host wayland-1 is this machine's LIVE desktop session. Refusing."
+    # A Wayland display name is a BARE NAME, never a path: libwayland resolves
+    # it against $XDG_RUNTIME_DIR. Rejecting any '/' therefore costs nothing
+    # legitimate and closes a real hole — a string compare against the literal
+    # "wayland-1" is bypassable by spelling, and `--host ./wayland-1` resolves
+    # to exactly the same live-desktop socket while walking straight past the
+    # refusal. Belt and braces: reject separators first, then compare the
+    # RESOLVED PATH rather than the name, so no spelling of the live socket
+    # (./wayland-1, sub/../wayland-1, an absolute path, a symlink to it) can
+    # reach it.
+    if [[ "${host_display}" == */* ]]; then
+      err "--host wants a bare Wayland display name, not a path: got '${host_display}'"
       exit 1
     fi
     [[ -S "${XDG_RUNTIME_DIR}/${host_display}" ]] \
       || { err "--host socket ${XDG_RUNTIME_DIR}/${host_display} does not exist"; exit 1; }
+    local host_real live_real
+    host_real="$(readlink -f -- "${XDG_RUNTIME_DIR}/${host_display}" 2>/dev/null || true)"
+    live_real="$(readlink -f -- "${XDG_RUNTIME_DIR}/wayland-1" 2>/dev/null || true)"
+    if [[ -n "${live_real}" && "${host_real}" == "${live_real}" ]]; then
+      err "--host '${host_display}' resolves to ${host_real}, which is this machine's LIVE desktop session (wayland-1). Refusing."
+      exit 1
+    fi
     HOST_KIND="attached:${host_display}"
     log "attaching to existing Wayland host: ${host_display}"
   else
@@ -755,10 +818,45 @@ main() {
     sleep 0.1
     waited=$((waited + 1))
   done
+  # Socket read-back. Two named failures, no silent skip.
+  #
+  # An EMPTY read-back used to fall through silently, which made this guard
+  # vacuous under exactly the condition that matters: without
+  # QT_FORCE_STDERR_LOGGING the "Accepting client connections" line goes to the
+  # journal, so the grep finds nothing and the guard "passes". Now that the
+  # runner sets that flag unconditionally, the line is GUARANTEED to be there,
+  # so its absence means something is wrong with the log capture itself and is
+  # reported as its own failure rather than shrugged off.
+  #
+  # A MISMATCH is fatal here, and that is a deliberate departure from the
+  # x11shim LAUNCHER's precedent rather than an oversight. That launcher's
+  # assert_socket_is_ours() is explicitly non-fatal, with the reason written
+  # down: it runs when a user's session is already up and "a wrong answer here
+  # is something the user must be TOLD, loudly, not something to tear a working
+  # session down over". This is not a launcher. It is a rig instrument whose
+  # whole output is a verdict, and the RUNNER precedent in the same family is
+  # run-xwayland.sh's X0-hygiene violation, which overrides the outcome code
+  # rather than printing a warning next to a green result. Serving a socket
+  # other than the one we asked for would invalidate every figure in the run
+  # AND put us next to the live desktop's namespace, so it takes the same
+  # shape: its own exit code that no caller can mistake for SURVIVED or DIED.
   local reported_socket
   reported_socket="$(grep -o 'Accepting client connections on sockets: QList([^)]*)' "${kwin_log}" 2>/dev/null | head -1 || true)"
-  if [[ -n "${reported_socket}" && "${reported_socket}" != *"\"${KWIN_SOCKET}\""* ]]; then
+  if [[ -z "${reported_socket}" ]]; then
+    err "SOCKET READ-BACK MISSING: KWin never printed its 'Accepting client connections on sockets' line to ${kwin_log}."
+    err "  QT_FORCE_STDERR_LOGGING=1 is set by this script precisely so that line exists; its absence means the log capture is broken, not that the socket is fine."
+    teardown_client
+    kill_kwin_now
+    teardown_host
+    finish 127 "${run_timeout}" "${kwin_log}"
+  fi
+  if [[ "${reported_socket}" != *"\"${KWIN_SOCKET}\""* ]]; then
     err "SOCKET MISMATCH: KWin reports [${reported_socket}] but this run asked for ${KWIN_SOCKET}"
+    err "  Every figure from this run would describe a socket we did not name. Refusing to report a verdict."
+    teardown_client
+    kill_kwin_now
+    teardown_host
+    finish 126 "${run_timeout}" "${kwin_log}"
   fi
 
   {
@@ -877,6 +975,8 @@ finish() {
   case "${status}" in
     124) log "SURVIVED: kwin_wayland still running and still identity-checked after ${run_timeout}s (TERM sent) — see ${kwin_log}" ;;
     125) log "IDENTITY-LOST: not reporting SURVIVED or DIED — see ${kwin_log}" ;;
+    126) log "SOCKET-MISMATCH: refusing to report a verdict — see ${kwin_log}" ;;
+    127) log "READ-BACK-MISSING: refusing to report a verdict — see ${kwin_log}" ;;
     *)   log "DIED: kwin_wayland exit status ${status} — see ${kwin_log}" ;;
   esac
 
