@@ -679,11 +679,9 @@ reason it's useful for Hyprland today).
 > of the forward plan; there is no task breakdown here.** Item 1 below
 > ("first concrete task for whoever picks this up") is a single sentence of
 > next-step, not a decomposition, and nothing after it breaks the work into
-> tasks. Recorded because the v1 plan
-> (the design plan (not included in this repository)) was written
-> from §0–§7 of this document plus the two already-executed plans
-> (the design plan (not included in this repository),
-> the design plan (not included in this repository)) — **not** from
+> tasks. Recorded because the v1 plan (not included in this repository)
+> was written from §0–§7 of this document plus the two already-executed
+> plans (also not included) — **not** from
 > a breakdown at the end of this file, because no such breakdown exists.
 > Anyone looking for one should stop looking; the plan file is the
 > breakdown.
