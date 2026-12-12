@@ -1,8 +1,8 @@
 # Research: how to actually test Intel
 
 Research date **2026-08-12**, live-verified against the upstream trackers and
-vendor pages linked inline. Every link is live with no local copy (sources in `docs/research/SOURCES.md`), so
-re-fetch before quoting a status: three of the issues below are open and can
+vendor pages linked inline (listed in `docs/research/SOURCES.md`). Every link
+is live with no local copy, so re-fetch before quoting a status: three of the issues below are open and can
 change, and one cited listing already read "deleted" when it was fetched.
 
 This answers one question left hanging by `docs/hardware-support.md`'s coverage
@@ -17,8 +17,8 @@ way to own Intel?
 
 **Buy the hardware. There is no cloud path to Intel + WSLg, and the ranking is
 Arc A310 first, everything else a distant second.** A discrete Arc A310
-(~€100, low-profile ASRock or Sparkle) dropped into the machine that is already
-this project's NVIDIA golden device is the cheapest way to reproduce a
+(~€100, low-profile ASRock or Sparkle) dropped into the NVIDIA Windows machine
+that already serves as the golden device is the cheapest way to reproduce a
 citable Intel failure on hardware we control. Renting is not an alternative at
 any price: Windows Server is not a WSLg host, Microsoft's GPU-partitioning
 support list contains no Intel GPU at all, and Intel's own Tiber cloud is

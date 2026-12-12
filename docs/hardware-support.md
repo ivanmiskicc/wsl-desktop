@@ -35,7 +35,7 @@ break, and the diagnostics must make a stranger's bug report actionable.
 | **NVIDIA** (discrete) | Expected working | Yes | An earlier private build of this stack ran the full desktop accelerated on NVIDIA; Hyprland upstream also carries NVIDIA-specific paths worth watching | NVIDIA discrete GPU on real WSLg — pass pending for this repository |
 | **AMD** (iGPU/discrete) | Expected working; unverified | Yes | Competitor (techneut92) reports d3d12 hardware-accelerated on AMD | Parity rig only, on Linux with an AMD Radeon 780M; real WSLg needs Windows on bare metal or a cloud AMD instance — a KVM guest cannot test it |
 | **Intel** (Arc / Xe iGPU) | **Known broken** — d3d12 renders black *at a full frame rate*; llvmpipe fallback required | Yes | Upstream [microsoft/wslg#1330](https://github.com/microsoft/wslg/issues/1330) (opened 2025-05-10, open): Arc 140T, `glxgears` black at 228-278 FPS, `GL_RENDERER` "D3D12 (Intel(R) Arc(TM) Graphics)", Windows 10.0.26100, WSL 2.4.13.0, Mesa 24.2.8. Corroborated across the whole Xe2/Arc iGPU tier by [microsoft/WSL#12634](https://github.com/microsoft/WSL/issues/12634) (opened 2025-02-25, still active 2026-08-07): Meteor/Arrow/Lunar/Panther Lake, black `glxgears`, `dxgkio_query_adapter_info Ioctl failed: -22`, workaround llvmpipe or a hand-built Mesa `dzn`. Same symptom techneut92 reported on Arc Xe (Meteor Lake); his installer detects Intel and forces llvmpipe by default (MIT, credited) | Not tested — a discrete Arc A310 next to another GPU is the cheapest reproduction (see coverage below) |
-| **Intel** (pre-Arc UHD 6xx) | **Split per SKU** — UHD 620 never reaches d3d12 at all (driver ioctl refused, automatic llvmpipe); UHD 630 reported working | Yes | [microsoft/wslg#1394](https://github.com/microsoft/wslg/issues/1394) (opened 2025-11-23, open): UHD 620, driver 31.0.101.2135, WDDM 3.1, `/dev/dxg` present but `dxgkio_is_feature_enabled: Ioctl failed: -22`. Against it, a working report on the same generation — `D3D12 (Intel(R) UHD Graphics 630)`, Mesa 22.3.3 | Not tested — a UHD 6xx machine running Windows off an external drive is planned |
+| **Intel** (pre-Arc UHD 6xx) | **Split per SKU** — UHD 620 never reaches d3d12 at all (driver ioctl refused, automatic llvmpipe); UHD 630 reported working | Yes | [microsoft/wslg#1394](https://github.com/microsoft/wslg/issues/1394) (opened 2025-11-23, open): UHD 620, driver 31.0.101.2135, WDDM 3.1, `/dev/dxg` present but `dxgkio_is_feature_enabled: Ioctl failed: -22`. Against it, a working report on the same generation — `D3D12 (Intel(R) UHD Graphics 630)`, Mesa 22.3.3 | Not tested |
 | **Qualcomm / ARM64** (Snapdragon X) | Unknown | Expected (llvmpipe builds on ARM64) | None yet | Not tested |
 | **No GPU / headless** | N/A | Yes | Parity rig runs this configuration continuously | Parity rig, every run |
 
@@ -89,10 +89,7 @@ it under `/lib/modules/$(uname -r)/extra/`, and persisting it via
 ## How coverage actually gets filled
 
 1. **Real hardware** — an NVIDIA Windows PC for the real-WSLg pass and an AMD
-   Linux machine for the parity rig. An Intel UHD 6xx machine running Windows
-   off an external drive is a planned, unverified way to cover one SKU of the
-   split UHD class; `docs/research/research-intel-testing.md` §2.3 has the
-   procedure and the three risks.
+   Linux machine for the parity rig.
 2. **Virtualization** — a Windows 11 KVM guest with nested virtualization
    covers everything except the GPU path (launcher, vgem, key routing, RAIL
    windowing, resize, clipboard, restart survival, llvmpipe). This is the

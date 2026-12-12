@@ -37,7 +37,8 @@ this project ships none of its own (position #4).
 parity rig (a headless Weston reproducing WSLg's no-dmabuf, `wl_shm`-only
 protocol surface, with a nested sway supplying the `wl_seat` KWin requires at
 connect time) and cross-checked against the shipped files. **None of it has
-been run on a real Windows host with a real WSLg session yet** — the golden-device pass has not happened. [`docs/verification.md`](verification.md)
+been run on a real Windows host with a real WSLg session yet** — the
+golden-device pass has not happened. [`docs/verification.md`](verification.md)
 §13 has this family's results in full and §14 the itemized list of what real
 WSLg still has to confirm. Two categories on this page are unmeasurable here
 rather than merely untested: **anything Windows-side**, and **anything
