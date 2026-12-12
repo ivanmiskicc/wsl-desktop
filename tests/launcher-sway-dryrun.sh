@@ -10,7 +10,7 @@ set -uo pipefail
 # exercises integration/launcher/sway's dry-run contract (WSLDESK_DRY_RUN=1:
 # one `EXPORT name=value` line per env var it would set, one `ACTION <desc>`
 # line per side effect, nothing side-effectful actually happens, exit 0) per
-# Task 4 of docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md:
+# Task 4 of the design plan (not included in this repository)
 #   1. no WAYLAND_DISPLAY            -> must refuse
 #   2. normal run                    -> EXACTLY the 2 WLR_ exports, and no
 #                                       AQ_*/HYPRLAND_* leakage whatsoever

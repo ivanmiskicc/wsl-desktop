@@ -12,7 +12,7 @@ set -uo pipefail
 # (WSLDESK_DRY_RUN=1: one `EXPORT name=value` line per env var it would set,
 # one `ACTION <desc>` line per side effect, nothing side-effectful happens,
 # exit 0), per Task 3 of
-# docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md.
+# the design plan (not included in this repository)
 #
 # WHAT IS ACTUALLY BEING PROTECTED HERE, in order of how badly it fails when
 # it breaks:

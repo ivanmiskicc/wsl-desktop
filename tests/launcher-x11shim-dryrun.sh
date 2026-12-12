@@ -11,7 +11,7 @@ set -uo pipefail
 # (WSLDESK_DRY_RUN=1: one `EXPORT name=value` line per env var it would set,
 # one `ACTION <desc>` line per side effect, nothing side-effectful happens,
 # exit 0), per Task 3 of
-# docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md as amended by the
+# the design plan (not included in this repository) as amended by the
 # free-display-scan ruling in that plan's ledger.
 #
 # WHAT IS ACTUALLY BEING PROTECTED HERE, in order of how badly it fails when

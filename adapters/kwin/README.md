@@ -28,7 +28,7 @@ D-Bus (`Compositing Type: QPainter`).
 ## Status: v1 shipped, rig-verified, not WSLg-verified
 
 v1 was built against
-[`docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md`](../../docs/superpowers/plans/2026-08-13-kwin-adapter-v1.md)
+the design plan (not included in this repository)
 and all six tasks are done. The family's own suite is **28 PASS + 0 XFAIL**
 ([`docs/verification.md`](../../docs/verification.md) §13), against
 `kwin-6.6.4-2.fc42` installed on the development machine, with the three

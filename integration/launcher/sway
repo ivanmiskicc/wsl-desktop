@@ -12,7 +12,7 @@ set -euo pipefail
 # via wl_shm). GPU (the wlroots patch series) is v2.
 #
 # Implements, in order, exactly the 5 steps Task 4 of
-# docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md specifies:
+# the design plan (not included in this repository) specifies:
 #   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
 #   2. export WLR_BACKENDS=wayland, WLR_RENDERER=pixman
 #   3. query the Windows PRIMARY display's real mode

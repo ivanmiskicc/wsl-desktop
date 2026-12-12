@@ -51,7 +51,7 @@
 
 .NOTES
     HARD RULES from Task 14 of
-    docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md (each one was
+    the design plan (not included in this repository) (each one was
     a real failure in an earlier build) and where each is implemented:
 
       - hook callback does near-zero work            -> HookCallback()

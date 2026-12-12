@@ -10,7 +10,7 @@
 #
 # Technique credit: techneut92/wsl-gnome-rdp-installer (MIT),
 # extras/wsl-dri-udev.rules — see
-# docs/research/competitor-audit-techneut92.md item #7. This is our own,
+# an earlier prior-art review item #7. This is our own,
 # independently written 3-line port of the same insight, not a copy.
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="video", MODE="0660"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", GROUP="render", MODE="0660"

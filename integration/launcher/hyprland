@@ -8,7 +8,7 @@ set -euo pipefail
 # launcher must never live anywhere Hyprland's own install could shadow it).
 #
 # Implements, in order, exactly the 9 steps Task 13 of
-# docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md specifies:
+# the design plan (not included in this repository) specifies:
 #   1. refuse to run without WAYLAND_DISPLAY (WSLg absent)
 #   2. modprobe vgem if /dev/dri/card0 is missing (sudo -n, never prompts);
 #      if it exists but isn't readable, name its ACTUAL owning group
@@ -139,7 +139,7 @@ step2_ensure_vgem() {
   # loop waiting for it.
   #
   # Credit: techneut92/wsl-gnome-rdp-installer (MIT) —
-  # docs/research/competitor-audit-techneut92.md item #7 documents that
+  # an earlier prior-art review item #7 documents that
   # the kernel's default GIDs for /dev/dri/card*/renderD* (39, 108) map to
   # 'video'/'render' on Fedora but to unrelated groups (e.g. 'irc',
   # 'netdev') on Ubuntu, so a hardcoded "join video" instruction can be a
@@ -353,7 +353,7 @@ list_x11_unix_entries() {
 #
 # Technique credit: techneut92/wsl-gnome-rdp-installer (MIT),
 # units/wslg-x11-unix-fix.sh — see
-# docs/research/competitor-audit-techneut92.md item #6. Our own port:
+# an earlier prior-art review item #6. Our own port:
 # we bind back each preserved entry individually rather than the whole
 # directory, and clean up our own preservation mount afterward (that
 # mount is ours, made with our own sudo, and unmounting IT is not the

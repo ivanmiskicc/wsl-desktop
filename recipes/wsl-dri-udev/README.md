@@ -1,6 +1,6 @@
 # WSL DRI device group ownership
 
-Fixes the Ubuntu half of `docs/research/competitor-audit-techneut92.md`
+Fixes the Ubuntu half of an earlier prior-art review
 item #7: the kernel's default GIDs for `/dev/dri/card*`/`renderD*` (39,
 108) map to the canonical `video`/`render` group names on Fedora-like
 distros, but to unrelated groups (e.g. `irc`, `netdev`) on Ubuntu — WSL's

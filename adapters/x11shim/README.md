@@ -10,7 +10,7 @@ inherits it unchanged: **not** direct-on-WSLg's Weston, and **not**
 glamor-accelerated.
 
 v1 is complete against
-`docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md` and rig-verified at
+the design plan (not included in this repository) and rig-verified at
 22 PASS + 1 XFAIL (`docs/verification.md` §11); the golden-device pass has not
 happened. This file is the family overview;
 [`docs/install-wsl-x11.md`](../../docs/install-wsl-x11.md) is the walkthrough.
@@ -211,12 +211,12 @@ numbers* contradict each other and the archive carries none, so they are
 flagged there rather than repeated here; the mechanism claims are in the
 retrieved text and stand.) The
 archived copy this project worked from is
-`docs/research/archive/github/tdcosta100-giste28636c2.md`.
+`docs/research/SOURCES.md`.
 
 Its one confirmed derivative,
 [kadenz-c's fork](https://gist.github.com/kadenz-c/f50f9f0de1c7431ddd14ae0cba74e91a)
 (Jan 2026, archived as
-`docs/research/archive/github/kadenz-c-gistf50f9f0d.md`), extends the
+`docs/research/SOURCES.md`), extends the
 documentation — broader distro/DE coverage, a `journalctl` troubleshooting
 section for Ubuntu and Debian — while preserving the identical underlying
 mechanism. Crediting it as a fork of the docs rather than of the mechanism

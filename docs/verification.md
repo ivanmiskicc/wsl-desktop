@@ -4,7 +4,7 @@ This is the plan's Step 4 deliverable: a table of what `tools/parity-rig/e2e.sh`
 checks with the actual measured numbers from a full green run on this machine,
 the unpatched-vs-patched baseline comparison, and the precise list of what is
 NOT verifiable off real WSLg — collected from every task in
-`docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md` as it landed.
+the design plan (not included in this repository) as it landed.
 
 Run it yourself: `tools/parity-rig/e2e.sh` (no arguments, no sudo, ~1 minute).
 It never touches the real `wayland-1` desktop session. Every number below is

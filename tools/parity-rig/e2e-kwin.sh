@@ -92,7 +92,7 @@ set -uo pipefail
 # collapses to zero, and the three THESIS-NEGATIVE gates (dmabuf==0, wl_drm==0,
 # buffer_params==0) ALL READ AS SATISFIED ON AN EMPTY DATASET. This is the
 # wlroots family's already-sealed finding
-# (docs/superpowers/plans/2026-08-11-wlroots-adapter-v1-ledger.md:30). Hence
+# (the design plan (not included in this repository)). Hence
 # CLIENT_RE below tolerates the padding AND zero client-side lines is a hard
 # named failure rather than a zero.
 #

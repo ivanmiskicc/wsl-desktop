@@ -103,13 +103,13 @@ first empirical checkpoint.
 > quoted six times. Rootful is simply the **absence of `-rootless`**.
 >
 > The v1 argv, per
-> `docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md`, is exactly:
+> the design plan (not included in this repository), is exactly:
 > `-displayfd <fd> -shm -noreset -fullscreen` (or `-geometry WxH`)
 > `-auth <cookie file>`. Never `-ac`, never `-glamor`.
 >
 > **The wrong command lines are left in place** — a research document
 > records what was researched, the same convention under which
-> `docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md` keeps its own
+> the design plan (not included in this repository) keeps its own
 > corrected-after-the-fact `output * mode` line. Each site carries a short
 > marker pointing back here. Note that the plan's "Research corrections"
 > list enumerates §0, §5, §6 and §8; the §4 occurrence (under "Display
@@ -147,7 +147,7 @@ live support thread, not a finished writeup.
 > "added revision 9, Aug 2024" under *`monitors.xml`* — a current revision 6
 > cannot postdate a revision 9, and neither sits comfortably under a total of
 > 12. The archived copy
-> (`docs/research/archive/github/tdcosta100-giste28636c2.md`, retrieved
+> (`docs/research/SOURCES.md`, retrieved
 > 2026-08-11 via `gh api gists/<id>`) records only `created`,
 > `last_activity` and a comment count — **no revision count and no
 > per-revision dates** — so nothing on disk can decide which of the three is
@@ -572,7 +572,7 @@ and only pick up Super/F24.
 Likely transfers, not yet verified. `winmode.ps1` finds the WSLg host
 window by title pattern (currently `aquamarine - WAYLAND*`) and drives it
 via `SW_RESTORE`/style stripping — never `SW_MAXIMIZE` (the
-`docs/superpowers/plans/`'s documented mandatory-size contract: WSLg's
+the design plans' documented mandatory-size contract: WSLg's
 RAIL transport kills the connection with protocol error 4 on a maximize).
 Since the nested-in-Hyprland architecture (§0) means there's still only
 **one** WSLg host window regardless of what's running inside Hyprland
@@ -680,10 +680,10 @@ reason it's useful for Hyprland today).
 > ("first concrete task for whoever picks this up") is a single sentence of
 > next-step, not a decomposition, and nothing after it breaks the work into
 > tasks. Recorded because the v1 plan
-> (`docs/superpowers/plans/2026-08-12-x11shim-adapter-v1.md`) was written
+> (the design plan (not included in this repository)) was written
 > from §0–§7 of this document plus the two already-executed plans
-> (`docs/superpowers/plans/2026-08-10-hyprland-wslg-v0.1.md`,
-> `docs/superpowers/plans/2026-08-11-wlroots-adapter-v1.md`) — **not** from
+> (the design plan (not included in this repository),
+> the design plan (not included in this repository)) — **not** from
 > a breakdown at the end of this file, because no such breakdown exists.
 > Anyone looking for one should stop looking; the plan file is the
 > breakdown.

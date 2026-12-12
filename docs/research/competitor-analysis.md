@@ -4,7 +4,7 @@ Research date: 2026-08-11. Scope: every project attempting some version of
 "a real desktop/compositor experience on WSL/WSLg," graded on the same axes
 we'd want applied to ourselves. Builds on, and does not repeat the legwork
 of, `docs/research/research-prior-art-survey.md` (the six-compositor-family
-survey) and `docs/research/archive/DISCOVERED.md` (the 65-source discovery
+survey) and `docs/research/SOURCES.md` (the 65-source discovery
 sweep) — this document's job is to turn that research into a head-to-head
 comparison and a set of "steal this" / "we already win here" calls. Deep
 new research for this pass went into `wsland` specifically (primary target,
@@ -55,7 +55,7 @@ dishonest:
 
 Where we clearly lead: fullscreen-over-taskbar (a real compositor owning
 the RDP session directly, not nested), a rig-verified, numbers-backed
-GPU-accel claim (2.05x measured speedup) rather than an assumed or
+GPU-accel claim (2.05x speedup, measured on the earlier private build) rather than an assumed or
 undocumented one, and full public source with 21 committed compositor
 patches anyone can read today. Where we tie or lose: wsland ships a working
 clipboard bridge today; we've explicitly deferred ours. wsland and
@@ -84,7 +84,7 @@ Scale: ✅ yes/strong · 🟡 partial/caveated · ❌ no/unattempted · ❓ unve
 
 | Project | Runs at all | Fullscreen over taskbar | GPU accel | Super/mod key | Clipboard (bidir/images) | Audio | Survives reboots/updates | Setup complexity | Source + license | Maintenance | Who it's for |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| **wsl-desktop (us)** | ✅ rig-verified 15/16 checks, real WSLg pass pending | ✅ real compositor, no nesting | ✅ measured 2.05x, GPU-verified on rig; real-WSLg pass pending | 🟡 PowerToys-based router shipped, not yet default-on | ❌ deferred by design | 🟡 not yet built (v0.1 scope) | 🟡 restart-survival tested on rig only | 🟡 multi-step (documented, not one-command) | ✅ full source, 21 committed patches, MIT | ✅ active | Tiling-WM Linux power users wanting control |
+| **wsl-desktop (us)** | ✅ rig-verified 15/16 checks, real WSLg pass pending | ✅ real compositor, no nesting | ✅ 2.05x on the earlier private build, GPU-verified on rig; real-WSLg pass pending | 🟡 PowerToys-based router shipped, not yet default-on | ❌ deferred by design | 🟡 not yet built (v0.1 scope) | 🟡 restart-survival tested on rig only | 🟡 multi-step (documented, not one-command) | ✅ full source, 21 committed patches, MIT | ✅ active | Tiling-WM Linux power users wanting control |
 | **wsland** | 🟡 1 confirmed external user, else unverified | ✅ (own RDP session, RAIL) | ❓ plausible via gfxredir reuse, unbenchmarked | 🟡 Alt-based bindings (INI-configurable), not Super | ✅ RDP clipboard channel implemented in source | ❓ unknown, not found in source read | ❓ untested | ✅ VHD swap, ~5 steps, no compile | ❓ closed *today*; was open Jan–Jul 2026, recoverable via git history/fork; no license file | 🟡 solo, bursty (today's push after 3-week gap) | Author's own daily use; now: closed-VHD end users |
 | **techneut92/wsl-gnome-rdp-installer** | ✅ tested Fedora 44 + Ubuntu 26.04 | ✅ headless+RDP, real desktop, multi-monitor | ✅ `GALLIUM_DRIVER=d3d12`, GL 4.6 verified (Intel iGPU auto-falls-back) | ❌ not addressed (GNOME/mstsc session, not compositor-level) | ❓ not documented in README | ❌ not covered | ✅ handles multi-distro UID collision, systemd 259 bug, kernel-bump re-fetch | ✅ one script, interactive, idempotent, self-update shim | ✅ full source, MIT, Shell | ✅ active (pushed 2026-08-03) | GNOME users wanting a real, accelerated headless desktop over RDP |
 | **phil-gg/configure-wsl2 ("Plow")** | ✅ | 🟡 nested (2nd Weston inside WSLg's) | ✅ deliberate Mesa d3d12+dxgkrnl, hardware-pinned | ❌ not documented | ❌ not documented | ❓ unknown | 🟡 unclear | 🟡 moderate, hardware-specific tuning | ✅ full source, 354 commits | ✅ active | KDE users on the exact tested hardware (RTX 4050 laptop) |
@@ -114,7 +114,7 @@ and Microsoft's own `rdpapplist` virtual channels — i.e., a genuine
 reimplementation of WSLg's Weston+FreeRDP+RAIL stack on a different
 compositor toolkit, not a wrapper or nested layer on top of WSLg. Full
 technical detail, source excerpts, and provenance in
-`docs/research/archive/competitors/wsland-deep-dive.md`; the headline facts:
+`docs/research/SOURCES.md`; the headline facts:
 
 **Architecture, in words.** Windows RDP client (the same `mstsc`-family
 client WSLg drives) connects over RDP to wsland's own FreeRDP *server*
@@ -137,7 +137,7 @@ setting), not a patch applied to Microsoft's own system-distro image.
   session on their machine, QWERTZ-keyboard concerns aside.
 - *Claimed, not independently verified by this survey:* "satisfies my
   personal daily usage requirements" (README); any performance/GPU-accel
-  number (none published — contrast with our own measured 2.05x); stability
+  number (none published — contrast with our 2.05x from the earlier private build); stability
   under real workloads (no crash reports beyond the one closed issue, but
   also nearly no user base to generate them).
 - *Structurally unverifiable:* whether the gfxredir-channel GPU path is
@@ -321,7 +321,7 @@ Prioritized, drawn directly from the gaps this analysis surfaced:
 4. **Publish our own head-to-head GPU numbers against a stock/software
    baseline more prominently** (from the absence of this everywhere else):
    we're the only project in this entire survey with a measured,
-   rig-verified GPU speedup number (2.05x). Nobody else — not wsland, not
+   GPU speedup number (2.05x, earlier private build). Nobody else — not wsland, not
    Plow, not techneut92's d3d12 GNOME path — publishes a number like this.
    That's a real, current differentiator worth leading with, not burying
    in `docs/verification.md`.
@@ -359,14 +359,14 @@ attached*:
 
 ## Sources
 
-New archive for this pass: `docs/research/archive/competitors/wsland-deep-dive.md`
+New archive for this pass: `docs/research/SOURCES.md`
 (full README, commit history, source excerpts, issue thread, sibling-repo
 and upstream-discussion cross-references, negative-finding search receipts).
 Everyone else graded from already-archived material:
-`docs/research/archive/github/techneut92-wsl-gnome-rdp-installer-README.md`,
-`docs/research/archive/github/phil-gg-configure-wsl2-README.md`,
-`docs/research/archive/github/jordankoehn-sway-wsl2-README.md` (+ issues
-1–3), `docs/research/archive/github/tdcosta100-*.md` (4 files),
-`docs/research/archive/reddit/bashonubuntuonwindows-1ak67qg-xfce-gwsl-gpu-guide.md`,
-plus `docs/research/archive/DISCOVERED.md` §1 for Orange/wdroid/HARTOS and
+`docs/research/SOURCES.md`,
+`docs/research/SOURCES.md`,
+`docs/research/SOURCES.md` (+ issues
+1–3), `docs/research/SOURCES.md` (4 files),
+`docs/research/SOURCES.md`,
+plus `docs/research/SOURCES.md` §1 for Orange/wdroid/HARTOS and
 the NixOS-WSL/ArchWSL/distrod adjacent-ecosystem entries.
